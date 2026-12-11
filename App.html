@@ -1,0 +1,934 @@
+<script>
+/* Team control room, website version (visual look, 10 Dec 2026). Reads the payload the script prepares each morning
+   (window.TCR_DATA) and draws four pages: Overview, Pipeline, 1:1 pages, Commits. Rings, standings, a day-by-day map and
+   opportunity bubbles; one chosen number drives the rings, the standings and the trend; hovering an ADR lights them up. Rules: should be = target x day / days;
+   within half a unit = on track; the team against the manager's targets, each ADR against their own forecast. */
+(function () {
+  'use strict';
+  var LIVE = null;
+  var SF_OPP = '';
+  /** The link start for an opportunity, from the Salesforce address in Settings (checked again here), or '' for no links. */
+  function sfOppBase(D) {
+    var u = D && D.links && typeof D.links.salesforce === 'string' ? D.links.salesforce : '';
+    return /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(force\.com|salesforce\.com)$/i.test(u) ? u + '/lightning/r/Opportunity/' : '';
+  }
+  function boot(D, keep) {
+  SF_OPP = sfOppBase(D);
+  // Names from Settings, made safe for HTML once: the source of the numbers, the weekly plan, the forecast sheet, the manager.
+  var NM = D.names || {};
+  var SRC = esc(NM.source || 'Salesforce'), PLAN = esc(NM.plan || 'weekly plan'), FCS = esc(NM.forecastSheet || 'forecast sheet');
+  var MGR = D.manager ? esc(first(D.manager)) : '';
+  var ctrl = new AbortController(), SIG = { signal: ctrl.signal };
+  var KEYS = ['dm', 'xdr', 'disc', 'scope'];
+  var LABEL = { dm: 'DMs', xdr: 'XDR DMs', disc: 'Discovery NWLs', scope: 'Scope NWLs' };
+  var DAY = 86400000;
+  var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  var MONTH = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  var WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  var WDL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  function parse(s) { var p = String(s).split('-'); return Date.UTC(+p[0], p[1] - 1, +p[2]); }
+  function iso(t) { return new Date(t).toISOString().slice(0, 10); }
+  function fmt(s) { var p = s.split('-'); return (+p[2]) + ' ' + MON[p[1] - 1] + ' ' + p[0]; }
+  function fmtS(s) { var p = s.split('-'); return (+p[2]) + ' ' + MON[p[1] - 1]; }
+  function fmtLong(s) { var t = new Date(parse(s)); return WDL[t.getUTCDay()] + ' ' + t.getUTCDate() + ' ' + MONTH[t.getUTCMonth()]; }
+  function wd(s) { return WD[new Date(parse(s)).getUTCDay()]; }
+  function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function num(n) { return Math.round(n).toLocaleString('en-GB'); }
+  function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+  function andList(a) { return a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]; }
+  function first(n) { return String(n).split(' ')[0]; }
+  function initials(n) { var p = String(n).split(' '); return (p[0].charAt(0) + p[p.length - 1].charAt(0)).toUpperCase(); }
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // ---------- the model ----------
+  var Q = D.quarters[0];
+  var T0 = parse(D.today), YD = iso(T0 - DAY), WK0 = iso(T0 - 7 * DAY);
+  var day = Math.min(Math.max(Math.round((T0 - parse(Q.start)) / DAY) + 1, 1), Math.round((parse(Q.end) - parse(Q.start)) / DAY) + 1);
+  var days = Math.round((parse(Q.end) - parse(Q.start)) / DAY) + 1;
+  var left = days - day, weeksLeft = Math.max(left, 1) / 7;
+  function st(a, t) {
+    if (!t) return { k: 'none', a: a, t: t };
+    var e = t * day / days, g = a - e;
+    return { k: Math.abs(g) <= 0.5 ? 'on' : (g > 0 ? 'ahead' : 'behind'), a: a, t: t, n: Math.round(Math.abs(g)), should: Math.round(e), pct: Math.round(a / t * 100), rel: g / t };
+  }
+  var targets = Q.targets || { dm: 0, xdr: 0, disc: 0, scope: 0 };
+  var team = { name: 'Team', team: true, s: {} };
+  KEYS.forEach(function (k) { team.s[k] = st(D.team[k], targets[k]); });
+  var STAGES = ['Discovery', 'Scope', 'Approved', 'Lost'];
+  function stage(o) { return o.status === 'Closed Lost' ? 'Lost' : o.status === 'Approved' ? 'Approved' : o.scope ? 'Scope' : 'Discovery'; }
+  var tot = { b: 0, n7: 0, opps: 0, arr: 0, Discovery: 0, Scope: 0, Approved: 0, Lost: 0, arrBy: { Discovery: 0, Scope: 0, Approved: 0, Lost: 0 } };
+  var people = D.adrs.map(function (a) {
+    var p = { name: a.name, first: first(a.name), ramping: a.ramping, s: {}, nb: 0, rel: 0, b: 0, n7: 0, opps: 0, Discovery: 0, Scope: 0, Approved: 0, Lost: 0,
+      held: a.held || {}, booked: a.booked || {}, bkd: a.bkd || {}, list: [] };
+    KEYS.forEach(function (k) { p.s[k] = st(a.actual[k], (a.forecast || {})[k]); if (p.s[k].k === 'behind') p.nb++; if (p.s[k].k !== 'none') p.rel += p.s[k].rel; });
+    Object.keys(p.booked).forEach(function (d) { var o = (parse(d) - T0) / DAY; if (o < 0) return; p.b += p.booked[d]; if (o < 7) p.n7 += p.booked[d]; });
+    D.opps.forEach(function (o) { if (o.adr === a.name) { p.opps++; p[stage(o)]++; p.list.push(o); } });
+    ['b', 'n7', 'opps'].concat(STAGES).forEach(function (f) { tot[f] += p[f]; });
+    return p;
+  });
+  D.opps.forEach(function (o) { tot.arr += o.arr || 0; tot.arrBy[stage(o)] += o.arr || 0; });
+  var byNeed = people.slice().sort(function (x, y) { return y.nb - x.nb || x.rel - y.rel; });
+  var byName = people.slice().sort(function (x, y) { return x.name < y.name ? -1 : 1; });
+  function person(name) { for (var i = 0; i < people.length; i++) if (people[i].name === name) return people[i]; return null; }
+  var GLYPH = { ahead: '▲', behind: '▼' };
+  function words(s) { return s.k === 'ahead' ? '▲ ' + s.n + ' ahead' : s.k === 'behind' ? '▼ ' + s.n + ' behind' : s.k === 'on' ? 'on track' : 'no forecast'; }
+  function code(s) { return s.k === 'ahead' ? '▲' + s.n : s.k === 'behind' ? '▼' + s.n : s.k; }
+  function need(s, long) {
+    if (!s.t) return 'no forecast';
+    var rest = s.t - s.a;
+    if (rest <= 0) return long ? 'target reached' : 'reached';
+    if (rest / weeksLeft < 1) return rest + ' more by ' + fmtS(Q.end);
+    return (rest / weeksLeft).toFixed(1) + ' a week to land';
+  }
+  function tipOf(p, k, s) {
+    var t = '<b>' + esc(p.name) + (p.ramping ? ' (ramping)' : '') + ' · ' + LABEL[k] + '</b><br>';
+    if (s.k === 'none') return t + s.a + ' so far, no forecast';
+    return t + s.a + ' of ' + s.t + ' (' + s.pct + '%)<br>Should be ' + s.should + ' today: ' + (s.k === 'on' ? 'on track' : s.n + ' ' + s.k) + '<br>' + need(s, true);
+  }
+  function cellAttrs(p, k, cls) {
+    var s = p.s[k];
+    return ' class="' + cls + '" tabindex="0" data-who="' + esc(p.name) + '" data-k="' + k + '" data-l="' + LABEL[k] + '" data-code="' + code(s) + '" data-tip="' + esc(tipOf(p, k, s)) + '"';
+  }
+
+  var IC = (function () {
+    function i(d, extra) { return '<svg class="ic' + (extra ? ' ' + extra : '') + '" viewBox="0 0 16 16" aria-hidden="true">' + d + '</svg>'; }
+    return {
+      home: i('<path d="M2.5 7.4 8 2.8l5.5 4.6v6a.8.8 0 0 1-.8.8H9.6V10H6.4v4.2H3.3a.8.8 0 0 1-.8-.8z"/>'),
+      pipe: i('<path d="M2 3.5h12l-4.6 5.2v4.2l-2.8 1.3V8.7z"/>'),
+      people: i('<circle cx="6" cy="5.4" r="2.4"/><path d="M1.8 13.4c.5-2.4 2.2-3.7 4.2-3.7s3.7 1.3 4.2 3.7"/><circle cx="11.4" cy="6" r="1.9"/><path d="M11.4 9.6c1.6 0 2.8 1 3.2 2.9"/>'),
+      commit: i('<rect x="2.2" y="2.6" width="11.6" height="11" rx="1.6"/><path d="M5 8.2l2 2 4-4.2"/>'),
+      target: i('<circle cx="8" cy="8" r="6.2"/><circle cx="8" cy="8" r="2.4"/>'),
+      cal: i('<rect x="2" y="3.2" width="12" height="10.6" rx="1.4"/><path d="M2 6.6h12M5.2 1.8v2.6M10.8 1.8v2.6"/>'),
+      list: i('<path d="M5.5 4h8.5M5.5 8h8.5M5.5 12h8.5M2.2 4h.6M2.2 8h.6M2.2 12h.6"/>'),
+      chev: i('<path d="M3.5 6 8 10.5 12.5 6"/>', 'chev'),
+      back: i('<path d="M9.5 3.5 5 8l4.5 4.5"/>'),
+      right: i('<path d="M6.5 3.5 11 8l-4.5 4.5"/>'),
+      info: i('<circle cx="8" cy="8" r="6.4"/><path d="M8 7.2v4M8 4.7v.3"/>'),
+      clear: i('<path d="M4 4l8 8M12 4l-8 8"/>'),
+      moon: i('<path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/>'),
+      sun: i('<circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/>'),
+      bell: i('<path d="M4 11.5V7.2a4 4 0 0 1 8 0v4.3l1.3 1.2H2.7z"/><path d="M6.6 14.2a1.5 1.5 0 0 0 2.8 0"/>'),
+      star: i('<path d="M8 1.8l1.8 3.9 4.2.5-3.1 2.9.8 4.2L8 11.2l-3.7 2.1.8-4.2L2 6.2l4.2-.5z"/>'),
+      warn: i('<path d="M8 2.2 14.4 13.4H1.6z"/><path d="M8 6.6v3.2M8 11.6v.2"/>'),
+      ext: i('<path d="M9.5 2.5h4v4M13.5 2.5 7.5 8.5M11.5 9.5v3.2a.8.8 0 0 1-.8.8H3.3a.8.8 0 0 1-.8-.8V5.3a.8.8 0 0 1 .8-.8h3.2"/>', 'ext'),
+      gear: i('<circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M3.5 12.5l1.1-1.1M11.4 4.6l1.1-1.1"/>'),
+      save: i('<path d="M3 2.5h8l2.5 2.5v8.5H3z"/><path d="M5.5 2.5v3.5h4.5V2.5M5.5 13.5V9.5h5v4"/>'),
+      logo: '<svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 15.5V10M8 15.5V6.5M12.5 15.5V9M17 15.5V4.5"/></svg>'
+    };
+  })();
+  function greet() { var h = new Date().getHours(); return h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'; }
+  function oppLink(o, text) { return o.id && SF_OPP ? '<a class="olink" href="' + SF_OPP + encodeURIComponent(o.id) + '/view" target="_blank" rel="noopener" data-tip="Open this opportunity in Salesforce">' + esc(text) + IC.ext + '</a>' : esc(text); }
+  function av(p, cls) { return '<span class="av' + (cls ? ' ' + cls : '') + '" aria-hidden="true">' + initials(p.name) + '</span>'; }
+  function bar(s, cls) {
+    if (!s.t) return '<span class="bar none' + (cls ? ' ' + cls : '') + '" aria-hidden="true"></span>';
+    var w = Math.min(100, s.a / s.t * 100), tk = day / days * 100;
+    return '<span class="bar ' + s.k + (cls ? ' ' + cls : '') + '" aria-hidden="true"><i style="width:' + w.toFixed(1) + '%"></i><b style="left:' + tk.toFixed(1) + '%"></b></span>';
+  }
+
+  // ---------- what the extra parts need ----------
+  function alerts() {
+    var out = [];
+    KEYS.filter(function (k) { return team.s[k].k === 'behind'; }).sort(function (a, b) { return team.s[a].rel - team.s[b].rel; }).forEach(function (k) {
+      var s = team.s[k]; out.push({ t: LABEL[k] + ': the team is ' + s.n + ' behind', w: s.a + ' of ' + s.t + ', should be ' + s.should + ' today', go: 'kpi:' + k });
+    });
+    byNeed.filter(function (p) { return p.b === 0; }).forEach(function (p) { out.push({ t: p.first + ': no DMs booked ahead', w: p.s.dm.a + ' of ' + (p.s.dm.t || 0) + ' DMs so far', go: 'person:' + p.name }); });
+    byNeed.filter(function (p) { return p.opps === 0; }).forEach(function (p) { out.push({ t: p.first + ': no opportunities this quarter', w: p.s.disc.a + ' Discovery NWLs so far, forecast ' + (p.s.disc.t || 0), go: 'person:' + p.name }); });
+    byNeed.filter(function (p) { return p.nb >= 3; }).forEach(function (p) { out.push({ t: p.first + ': behind on ' + p.nb + ' targets', w: KEYS.filter(function (k) { return p.s[k].k === 'behind'; }).map(function (k) { return LABEL[k]; }).join(', '), go: 'person:' + p.name }); });
+    var seen = {};
+    return out.filter(function (x) { if (seen[x.go]) return false; seen[x.go] = 1; return true; }).slice(0, 3);
+  }
+  function lastSnapshot() {
+    var h = (D.history || []).filter(function (x) { return x.date < D.today; });
+    return h.length ? h[h.length - 1] : null;
+  }
+  function sinceYesterday() {
+    var snap = lastSnapshot();
+    if (snap) {
+      var lines = KEYS.map(function (k) {
+        var who = people.map(function (p) { var b = snap.adrs && snap.adrs[p.name] ? snap.adrs[p.name][k] || 0 : 0; return { p: p, n: p.s[k].a - b }; })
+          .filter(function (x) { return x.n; }).sort(function (a, b) { return b.n - a.n || (a.p.name < b.p.name ? -1 : 1); });
+        var n = team.s[k].a - ((snap.team || {})[k] || 0);
+        return { n: n, what: LABEL[k], who: who.map(function (x) { return esc(x.p.first) + ' ' + (x.n > 0 ? '+' : '') + x.n; }).join(' · ') };
+      });
+      return { head: 'Since ' + fmtLong(snap.date) + ' morning', lines: lines, note: 'This morning’s numbers against the copy the script kept on ' + fmtLong(snap.date) + '.' };
+    }
+    var held = people.map(function (p) { return { p: p, n: p.held[YD] || 0 }; }).filter(function (x) { return x.n; }).sort(function (a, b) { return b.n - a.n || (a.p.name < b.p.name ? -1 : 1); });
+    var opened = D.opps.filter(function (o) { return o.opened === YD; }), scoped = D.opps.filter(function (o) { return o.scope === YD; }), appr = D.opps.filter(function (o) { return o.approved === YD; });
+    function names(list) { return list.map(function (o) { return esc(first(o.adr)) + ': ' + esc(o.account); }).join(' · '); }
+    return { head: 'Yesterday, ' + fmtLong(YD), note: 'From the dates in ' + SRC + '. From the second morning this compares the day’s numbers with the copy the script keeps, so late entries are caught too.', lines: [
+      { n: held.reduce(function (a, x) { return a + x.n; }, 0), what: 'DMs held', who: held.map(function (x) { return esc(x.p.first) + ' ' + x.n; }).join(' · ') },
+      { n: opened.length, what: opened.length === 1 ? 'Discovery NWL opened' : 'Discovery NWLs opened', who: names(opened) },
+      { n: scoped.length, what: 'moved to Scope', who: scoped.length ? names(scoped) : 'none yesterday (opportunities opened this quarter)' },
+      { n: appr.length, what: 'approved', who: appr.length ? names(appr) : 'none yesterday' }] };
+  }
+  function wins() {
+    var out = [];
+    D.opps.forEach(function (o) {
+      if (o.approved && o.approved >= WK0 && o.approved <= YD) out.push({ o: o, d: o.approved, what: 'Approved' });
+      else if (o.scope && o.scope >= WK0 && o.scope <= YD) out.push({ o: o, d: o.scope, what: 'Scope' });
+    });
+    return out.sort(function (a, b) { return a.d < b.d ? 1 : a.d > b.d ? -1 : (a.o.adr < b.o.adr ? -1 : 1); });
+  }
+  function weekAhead() {
+    var out = [];
+    for (var i = 0; i < 14; i++) {
+      var d = iso(T0 + i * DAY), who = [];
+      people.forEach(function (p) { if (p.booked[d]) who.push({ p: p, n: p.booked[d] }); });
+      who.sort(function (a, b) { return b.n - a.n || (a.p.name < b.p.name ? -1 : 1); });
+      out.push({ d: d, who: who, n: who.reduce(function (a, x) { return a + x.n; }, 0) });
+    }
+    return out;
+  }
+  function dailySeries(k) {
+    var cum = [0], c = 0, byDay = {}, i, d, n = day - 1;
+    if (k === 'dm') people.forEach(function (p) { Object.keys(p.held).forEach(function (x) { byDay[x] = (byDay[x] || 0) + p.held[x]; }); });
+    else if (k === 'disc') D.opps.forEach(function (o) { byDay[o.opened] = (byDay[o.opened] || 0) + 1; });
+    else return null;
+    for (i = 1; i <= n; i++) { d = iso(parse(Q.start) + (i - 1) * DAY); c += byDay[d] || 0; cum.push(c); }
+    return cum;
+  }
+  function historySeries(k) {
+    var pts = (D.history || []).filter(function (h) { return h.date >= Q.start && h.date <= Q.end && h.team && h.team[k] != null; })
+      .map(function (h) { return { i: Math.round((parse(h.date) - parse(Q.start)) / DAY) + 1, v: h.team[k] }; });
+    return pts.length >= 2 ? pts : null;
+  }
+  function weeks(p) {
+    var out = [], start = parse(Q.start);
+    for (var w = 0; start + w * 7 * DAY < T0; w++) {
+      var a = start + w * 7 * DAY, n = 0;
+      for (var i = 0; i < 7; i++) if (a + i * DAY < T0) n += p.held[iso(a + i * DAY)] || 0;
+      out.push({ a: iso(a), n: n, part: a + 6 * DAY >= T0 });
+    }
+    return out.slice(-6);
+  }
+  // commits: a booking counts in the week of its booking day; a week runs Sunday to Saturday around its Monday
+  var CW = (D.commits && D.commits.weeks) || [];
+  var hasBkd = people.some(function (p) { return Object.keys(p.bkd).length; });
+  function bookedInWeek(p, monday) {
+    var s = parse(monday) - DAY, n = 0;
+    for (var i = 0; i < 7; i++) n += p.bkd[iso(s + i * DAY)] || 0;
+    return n;
+  }
+
+  // ---------- state ----------
+  function latestWeek() { if (hasBkd) return Math.max(0, CW.length - 1); for (var i = CW.length - 1; i >= 0; i--) { var c = CW[i].rows.filter(function (r) { return r.commit; }), t = c.filter(function (r) { return r.booked != null; }); if (c.length && t.length * 2 >= c.length) return i; } return Math.max(0, CW.length - 1); }
+  var S = { view: 'overview', q: 0, info: false, qmenu: false, list: false, who: byNeed[0] ? byNeed[0].name : '', trend: 'dm', week: latestWeek(), winsAll: false, settings: false, setMsg: '', metric: 'dm', stg: '' };
+  var F = { adr: '', when: '', from: '', to: '', stage: '', arr: '', text: '' };
+  try { if (localStorage.getItem('tcr-dark') === '1') document.documentElement.classList.add('dark'); } catch (e) { /* the page frame may refuse storage */ }
+
+  // ---------- pieces ----------
+  function timeline() {
+    var s = parse(Q.start), e = parse(Q.end), ms = [], cur = 0, G = 3;
+    for (var t = s; t <= e;) {
+      var dt = new Date(t), y = dt.getUTCFullYear(), m = dt.getUTCMonth(), a = t, b = Math.min(e, Date.UTC(y, m + 1, 0));
+      var len = Math.round((b - a) / DAY) + 1, done = Math.max(0, Math.min(len, Math.round((T0 - a) / DAY) + 1));
+      if (T0 >= a && T0 <= b) cur = ms.length;
+      ms.push({ m: m, len: len, done: done });
+      t = Date.UTC(y, m + 1, 1);
+    }
+    var tip = '<b>Today, ' + fmt(D.today) + '</b><br>Day ' + day + ' of ' + days + ' in ' + esc(Q.name) + ': ' + Math.round(day / days * 100) + '% of the quarter gone, ' + plural(left, 'day', 'days') + ' to go.<br>' + fmt(Q.start) + ' to ' + fmt(Q.end);
+    var h = '<div class="qt"><div class="qt-w"><div class="qt-bar" tabindex="0" data-tip="' + esc(tip) + '" aria-label="' + esc('Day ' + day + ' of ' + days + ' in ' + Q.name + ', ' + plural(left, 'day', 'days') + ' to go') + '">';
+    h += ms.map(function (x, i) { return '<span class="qt-m" style="flex:' + x.len + '">' + (x.done ? '<i style="width:' + (x.done / x.len * 100).toFixed(2) + '%;animation-delay:' + (i * 0.18).toFixed(2) + 's"></i>' : '') + '</span>'; }).join('');
+    h += '<b class="qt-dot" style="left:calc((100% - ' + (G * (ms.length - 1)) + 'px) * ' + (day / days).toFixed(4) + ' + ' + (G * cur) + 'px)"></b></div>';
+    h += '<div class="qt-lab" aria-hidden="true">' + ms.map(function (x) { return '<span style="flex:' + x.len + '">' + MON[x.m] + '</span>'; }).join('') + '</div></div>';
+    return h + '<div class="qt-txt"><b>Day ' + day + ' of ' + days + '</b><span>' + plural(left, 'day', 'days') + ' to go</span></div></div>';
+  }
+  function story() {
+    var b = KEYS.filter(function (k) { return team.s[k].k === 'behind'; }), ok = KEYS.length - b.length;
+    var allAhead = KEYS.every(function (k) { return team.s[k].k !== 'on'; });
+    var h = '<p class="story">Team ' + (allAhead ? 'ahead' : 'on track or ahead') + ' on ' + (b.length ? ok + ' of ' + KEYS.length + ' targets' : 'all ' + KEYS.length + ' targets');
+    if (b.length) h += ', ' + andList(b.map(function (k) { return '<span class="nw"><span class="behind">' + team.s[k].n + ' behind</span> on ' + LABEL[k] + '</span>'; }));
+    h += '.</p>';
+    var nd = byNeed.filter(function (p) { return p.nb >= 3; });
+    if (nd.length) h += '<p class="story2">' + andList(nd.map(function (p) { return esc(p.first); })) + (nd.length > 1 ? ' are each' : ' is') + ' behind on ' + (nd.every(function (p) { return p.nb === nd[0].nb; }) ? nd[0].nb : '3 or more') + ' targets.</p>';
+    return h;
+  }
+  function figAttrs(p, k) {
+    var s = p.s[k];
+    return ' data-who="' + esc(p.name) + '" data-k="' + k + '" data-l="' + LABEL[k] + '" data-code="' + code(s) + '" data-tip="' + esc(tipOf(p, k, s)) + '"';
+  }
+  // a ring: the thick arc is how far along; the thin arc and the mark are where the number should be today
+  function ring(s, i, noPace) {
+    var R = 50, c = 2 * Math.PI * R, ri = 37, ci = 2 * Math.PI * ri, pace = day / days, p = s.t ? Math.min(1, s.a / s.t) : 0;
+    var ang = (pace * 360 - 90) * Math.PI / 180;
+    var h = '<svg class="rg ' + s.k + '" viewBox="0 0 120 120" aria-hidden="true" style="--i:' + (i || 0) + '"><circle class="rg-tr" cx="60" cy="60" r="' + R + '"/>';
+    if (!noPace && s.t) h += '<circle class="rg-pc" cx="60" cy="60" r="' + ri + '" transform="rotate(-90 60 60)" style="--c:' + ci.toFixed(2) + ';--off:' + (ci * (1 - pace)).toFixed(2) + '"/>';
+    if (s.t && s.a > 0) h += '<circle class="rg-fi" cx="60" cy="60" r="' + R + '" transform="rotate(-90 60 60)" style="--c:' + c.toFixed(2) + ';--off:' + (c * (1 - p)).toFixed(2) + '"/>';
+    if (!noPace && s.t) h += '<line class="rg-tk" x1="' + (60 + 31 * Math.cos(ang)).toFixed(2) + '" y1="' + (60 + 31 * Math.sin(ang)).toFixed(2) + '" x2="' + (60 + 58 * Math.cos(ang)).toFixed(2) + '" y2="' + (60 + 58 * Math.sin(ang)).toFixed(2) + '"/>';
+    return h + '</svg>';
+  }
+  function ringCard(k, i) {
+    var s = team.s[k];
+    return '<button class="rk ' + s.k + '" style="--i:' + i + '" data-act="metric" data-v="' + k + '" aria-pressed="' + (S.metric === k) + '" data-kpi="' + k + '"' + figAttrs(team, k) + '>'
+      + '<span class="rk-g">' + ring(s, i) + '<span class="rk-c"><b data-count="' + s.a + '">' + s.a + '</b><small>of ' + (s.t || 'no target') + '</small></span></span>'
+      + '<span class="rk-t"><span class="rk-l">' + LABEL[k] + '</span><span class="rk-st ' + s.k + '">' + words(s) + '</span>'
+      + (s.t ? '<span class="rk-f">should be ' + s.should + ' today</span><span class="rk-f">' + need(s, true) + '</span>' : '') + '</span></button>';
+  }
+  function sortFor(k) {
+    return people.slice().sort(function (x, y) {
+      var a = x.s[k], b = y.s[k], an = a.k === 'none', bn = b.k === 'none';
+      if (an !== bn) return an ? 1 : -1;
+      return (an ? 0 : a.rel - b.rel) || (x.name < y.name ? -1 : 1);
+    });
+  }
+  function metricSeg() {
+    return '<div class="seg" role="group" aria-label="Which number">' + KEYS.map(function (kk) { return '<button class="btn" data-act="metric" data-v="' + kk + '" aria-pressed="' + (kk === S.metric) + '">' + LABEL[kk] + '</button>'; }).join('') + '</div>';
+  }
+  // where everyone stands: one line for where each ADR should be today; a bar to the right when ahead, to the left when behind
+  function standings() {
+    var k = S.metric, list = sortFor(k), mx = 0.04;
+    list.forEach(function (p) { if (p.s[k].k !== 'none') mx = Math.max(mx, Math.abs(p.s[k].rel)); });
+    var na = list.filter(function (p) { return p.s[k].k === 'ahead'; }).length, nb = list.filter(function (p) { return p.s[k].k === 'behind'; }).length;
+    var h = '<div class="sd" data-metric="' + k + '"><div class="sd-top">' + metricSeg() + '<p class="sd-sum"><span class="ahead">' + na + ' ahead</span> · <span class="behind">' + nb + ' behind</span></p></div>';
+    h += '<div class="sd-ax" aria-hidden="true"><span></span><span class="sd-ax-p"><span>◀ behind</span><span class="m">should be today</span><span>ahead ▶</span></span><span></span></div>';
+    h += list.map(function (p, i) {
+      var s = p.s[k], w = s.k === 'ahead' || s.k === 'behind' ? Math.max(1.5, Math.abs(s.rel) / mx * 48) : 0;
+      var lab = s.k === 'none' ? 'no forecast' : s.k === 'on' ? 'on track' : GLYPH[s.k] + ' ' + s.n;
+      return '<div class="sd-r lk rowlink" style="--i:' + i + ';--w:' + w.toFixed(2) + '%" data-who="' + esc(p.name) + '" data-act="person" data-v="' + esc(p.name) + '" tabindex="0" data-tip="' + esc(tipOf(p, k, s)) + '">'
+        + '<span class="sd-n">' + av(p) + '<span><b>' + esc(p.name) + '</b><small>' + (s.k === 'none' ? 'no forecast' : s.a + ' of ' + s.t) + (p.ramping ? ' · ramping' : '') + '</small></span></span>'
+        + '<span class="sd-p ' + s.k + '"><span class="sd-mid"></span>' + (s.k === 'none' ? '' : '<span class="sd-b"></span>') + '</span><span class="sd-v ' + s.k + '">' + lab + '</span></div>';
+    }).join('');
+    return h + '</div>';
+  }
+  // all four numbers for every ADR: green ahead, orange behind, stronger the further from where they should be today
+  function matrix() {
+    var h = '<div class="mx" role="table" aria-label="Each ADR against their own forecast"><div class="mx-r mx-h" role="row"><span role="columnheader">ADR</span>' + KEYS.map(function (k) { return '<span role="columnheader">' + LABEL[k] + '</span>'; }).join('') + '</div>';
+    byNeed.forEach(function (p, i) {
+      h += '<div class="mx-r lk" role="row" style="--i:' + i + '" data-who="' + esc(p.name) + '"><button class="mx-n" role="rowheader" data-act="person" data-v="' + esc(p.name) + '">' + av(p) + '<span>' + esc(p.first) + '</span></button>' + KEYS.map(function (k, j) {
+        var s = p.s[k], a = s.k === 'ahead' || s.k === 'behind' ? 0.16 + Math.min(1, Math.abs(s.rel) * 2.5) * 0.5 : 0;
+        return '<span role="cell" tabindex="0" class="mx-c ' + s.k + '" style="--j:' + j + ';--a:' + a.toFixed(2) + '" data-act="person" data-v="' + esc(p.name) + '"' + figAttrs(p, k) + '><b>' + (s.k === 'none' ? '·' : s.k === 'on' ? '●' : '<i>' + GLYPH[s.k] + '</i>' + s.n) + '</b><small>' + (s.k === 'none' ? 'no forecast' : s.a + ' of ' + s.t) + '</small></span>';
+      }).join('') + '</div>';
+    });
+    return h + '</div>';
+  }
+  function trendChart() {
+    var k = S.trend, cum = dailySeries(k), hist = cum ? null : historySeries(k), s = team.s[k];
+    var W = 1100, H = 300, l = 46, r = 120, t = 24, b = 32, pw = W - l - r, ph = H - t - b;
+    var vals = cum ? cum : hist ? hist.map(function (x) { return x.v; }) : [0];
+    var ymax = Math.max(s.t || 1, Math.max.apply(null, vals)) * 1.07;
+    function X(dd) { return l + dd / days * pw; }
+    function Y(v) { return t + ph - v / ymax * ph; }
+    function P(a) { return a.map(function (q) { return q[0].toFixed(1) + ',' + q[1].toFixed(1); }).join(' '); }
+    function sh(i) { return s.t * i / days; }
+    var g = '<svg class="ch" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(LABEL[k] + ': ' + s.a + ' so far against where they should be, day by day; target ' + s.t) + '">';
+    var step = ymax > 300 ? 100 : ymax > 120 ? 50 : ymax > 40 ? 20 : 10;
+    for (var v = 0; v <= ymax; v += step) g += '<line class="gl" x1="' + l + '" x2="' + (W - r) + '" y1="' + Y(v).toFixed(1) + '" y2="' + Y(v).toFixed(1) + '"/><text class="ax" x="' + (l - 8) + '" y="' + (Y(v) + 4).toFixed(1) + '" text-anchor="end">' + v + '</text>';
+    for (var tm = parse(Q.start); tm <= parse(Q.end);) { var dd0 = Math.round((tm - parse(Q.start)) / DAY), dt = new Date(tm); g += '<text class="ax" x="' + (X(dd0) + 2).toFixed(1) + '" y="' + (H - 9) + '">' + MON[dt.getUTCMonth()] + '</text><line class="mt" x1="' + X(dd0).toFixed(1) + '" x2="' + X(dd0).toFixed(1) + '" y1="' + (t + ph) + '" y2="' + (t + ph + 5) + '"/>'; tm = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 1); }
+    if (cum && s.t) {
+      var base = cum.map(function (v2, i) { return [X(i), Y(sh(i))]; }).reverse();
+      g += '<polygon class="gap-up" points="' + P(cum.map(function (v2, i) { return [X(i), Y(Math.max(v2, sh(i)))]; }).concat(base)) + '"/>';
+      g += '<polygon class="gap-dn" points="' + P(cum.map(function (v2, i) { return [X(i), Y(Math.min(v2, sh(i)))]; }).concat(base)) + '"/>';
+    }
+    g += '<line class="today" x1="' + X(day).toFixed(1) + '" x2="' + X(day).toFixed(1) + '" y1="' + t + '" y2="' + (t + ph) + '"/><text class="tdl" x="' + (X(day) + 4).toFixed(1) + '" y="' + (t + 10) + '">today</text>';
+    if (s.t) {
+      g += '<line class="should" x1="' + X(0) + '" y1="' + Y(0) + '" x2="' + X(days).toFixed(1) + '" y2="' + Y(s.t).toFixed(1) + '"/>';
+      g += '<text class="lb-should" x="' + (X(day) + 8).toFixed(1) + '" y="' + (Y(s.should) + 18).toFixed(1) + '">should be ' + s.should + '</text>';
+      g += '<text class="lb-should" x="' + (X(days) + 6).toFixed(1) + '" y="' + (Y(s.t) + 4).toFixed(1) + '">' + s.t + ' target</text>';
+    }
+    var lx = 0, lv = 0;
+    if (cum) {
+      lx = cum.length - 1; lv = cum[lx];
+      g += '<polyline class="real draw" pathLength="1" points="' + P(cum.map(function (v2, i) { return [X(i), Y(v2)]; })) + '"/>';
+    } else if (hist) {
+      g += '<polyline class="real draw" pathLength="1" points="' + P(hist.map(function (x) { return [X(x.i), Y(x.v)]; })) + '"/>';
+      lx = hist[hist.length - 1].i; lv = hist[hist.length - 1].v;
+    }
+    if (cum || hist) {
+      g += '<circle class="pulse" cx="' + X(lx).toFixed(1) + '" cy="' + Y(lv).toFixed(1) + '" r="5"/><circle class="realdot" cx="' + X(lx).toFixed(1) + '" cy="' + Y(lv).toFixed(1) + '" r="5.5"/><text class="lb-real" x="' + (X(lx) - 8).toFixed(1) + '" y="' + (Y(lv) - 12).toFixed(1) + '" text-anchor="end">' + lv + ' so far</text>';
+    }
+    g += '<line class="cross" x1="0" x2="0" y1="' + t + '" y2="' + (t + ph) + '" style="display:none"/><circle class="crossdot" r="4.5" style="display:none"/><rect class="hit" x="' + l + '" y="' + t + '" width="' + pw + '" height="' + ph + '"/></svg>';
+    var opts = KEYS.map(function (kk) {
+      var ok = !!dailySeries(kk) || !!historySeries(kk);
+      return '<button class="btn" data-act="trend" data-v="' + kk + '" aria-pressed="' + (kk === k) + '"' + (ok ? '' : ' disabled data-tip="Starts filling from the second morning: the script keeps a copy each day"') + '>' + LABEL[kk] + '</button>';
+    }).join('');
+    var note = cum ? (k === 'dm' ? 'DMs by the day they were held (' + SRC + ').' : 'Discovery NWLs by the day they were opened (' + SRC + ').') : hist ? 'From the copies the script keeps each morning.' : 'No daily copies yet: the line starts on the second morning the script runs.';
+    return '<div class="ch-top"><div class="seg" role="group" aria-label="Which number">' + opts + '</div><span class="key"><i></i>so far<i class="k-should"></i>where it should be<i class="k-up"></i>ahead<i class="k-dn"></i>behind</span></div><div class="trw" data-trend="' + k + '">' + g + '</div><p class="ex-note">' + note + ' Hover the chart for any day.</p>';
+  }
+  function bindTrend() {
+    var box = document.querySelector('.trw');
+    if (!box) return;
+    var svg = box.querySelector('svg'), hit = svg.querySelector('.hit'), cross = svg.querySelector('.cross'), dot = svg.querySelector('.crossdot');
+    var k = box.dataset.trend, cum = dailySeries(k), s = team.s[k];
+    if (!cum) return;
+    var W = 1100, l = 46, r = 120, t = 24, b = 32, pw = W - l - r, H = 300, ph = H - t - b;
+    var ymax = Math.max(s.t || 1, Math.max.apply(null, cum)) * 1.07;
+    function X(dd) { return l + dd / days * pw; }
+    function Y(v) { return t + ph - v / ymax * ph; }
+    hit.addEventListener('mousemove', function (evt) {
+      var rc = svg.getBoundingClientRect(), x = (evt.clientX - rc.left) / rc.width * W, dd = Math.round((x - l) / pw * days);
+      if (dd < 1 || dd > cum.length - 1) { cross.style.display = dot.style.display = 'none'; tip.classList.remove('show'); return; }
+      var date = iso(parse(Q.start) + (dd - 1) * DAY);
+      cross.setAttribute('x1', X(dd)); cross.setAttribute('x2', X(dd)); cross.style.display = '';
+      dot.setAttribute('cx', X(dd)); dot.setAttribute('cy', Y(cum[dd])); dot.style.display = '';
+      tip.innerHTML = '<b>' + wd(date) + ' ' + fmtS(date) + ' (day ' + dd + ')</b><br>' + cum[dd] + ' ' + LABEL[k] + ' so far' + (s.t ? ', should be ' + Math.round(s.t * dd / days) : '');
+      tip.classList.add('show');
+      var tx = Math.min(window.innerWidth - tip.offsetWidth - 8, evt.clientX + 14), ty = evt.clientY - tip.offsetHeight - 12;
+      tip.style.left = tx + 'px'; tip.style.top = (ty < 8 ? evt.clientY + 16 : ty) + 'px';
+    });
+    hit.addEventListener('mouseleave', function () { cross.style.display = dot.style.display = 'none'; tip.classList.remove('show'); });
+  }
+  function sinceCard() {
+    var y = sinceYesterday();
+    return '<h2 class="sr">Since yesterday</h2><div class="sec-h" style="margin:0 0 6px"><h2 aria-hidden="true">Since yesterday</h2><p>' + esc(y.head) + '</p></div>'
+      + y.lines.map(function (x) { return '<div class="sy-r"><span class="sy-n' + (x.n ? '' : ' z') + '">' + (x.n > 0 ? '+' + x.n : x.n) + '</span><span class="sy-t"><b>' + x.what + '</b>' + (x.who ? '<span>' + x.who + '</span>' : '') + '</span></div>'; }).join('')
+      + '<p class="ex-note">' + y.note + '</p>';
+  }
+  function winsCard() {
+    var w = wins(), nS = w.filter(function (x) { return x.what === 'Scope'; }).length, nA = w.length - nS, arr = w.reduce(function (a, x) { return a + (x.o.arr || 0); }, 0);
+    var show = S.winsAll ? w.length : 5;
+    var appr = people.filter(function (p) { return p.Approved; });
+    var h = '<div class="sec-h" style="margin:0 0 6px"><h2>Wins</h2><p>last 7 days</p></div>';
+    h += '<div class="wn-top"><span class="wn-star" aria-hidden="true">' + IC.star + IC.star + IC.star + '</span><p><b>' + (w.length ? nS + ' moved to Scope' + (nA ? ', ' + nA + ' approved' : '') : 'No moves to Scope this week yet') + '</b>' + (w.length ? ' · est. ARR ' + num(arr) : '') + '</p></div>';
+    h += '<ul class="wn">' + w.slice(0, show).map(function (x) { return '<li><span class="wn-d">' + fmtS(x.d) + '</span><span><b>' + esc(first(x.o.adr)) + '</b> · ' + oppLink(x.o, x.o.account) + (x.what === 'Approved' ? '<span class="wn-what">approved</span>' : '') + '</span><span class="wn-a">' + (x.o.arr ? num(x.o.arr) : '') + '</span></li>'; }).join('') + '</ul>';
+    if (w.length > 5) h += '<button class="btn more-btn" data-act="wins">' + IC.chev + '<span>' + (S.winsAll ? 'Show fewer' : (w.length - 5) + ' more') + '</span></button>';
+    h += '<p class="ex-note">Approved this quarter: ' + tot.Approved + (appr.length ? ' (' + andList(appr.map(function (p) { return esc(p.first) + ' ' + p.Approved; })) + ')' : '') + '. Moves to Scope: opportunities opened this quarter.</p>';
+    return h;
+  }
+
+  // ---------- day by day: held before today, booked from today on ----------
+  function cellFor(p, d, i, ti) {
+    var vh = p.held[d] || 0, vb = p.booked[d] || 0, past = i < ti, isT = i === ti;
+    var cls = past ? 'h' + Math.min(vh, 5) : isT ? (vh ? 'h' + Math.min(vh, 5) : vb ? 'b' + Math.min(vb, 5) : 'h0') : 'b' + Math.min(vb, 5);
+    var txt = past ? (vh ? plural(vh, 'DM', 'DMs') + ' held' : 'no DMs held')
+      : isT ? (vh ? plural(vh, 'DM', 'DMs') + ' held' : 'none held yet') + (vb ? ', ' + vb + ' booked' : '')
+      : (vb ? plural(vb, 'DM', 'DMs') + ' booked' : 'nothing booked yet');
+    return { cls: cls, vh: vh, vb: vb, tip: '<b>' + esc(p.first) + ' · ' + wd(d) + ' ' + fmtS(d) + (isT ? ' (today)' : '') + '</b><br>' + txt };
+  }
+  function heat() {
+    var cw = 11, gp = 2, rh = 26, nameW = 158, totW = 136, top0 = 30, s0 = parse(Q.start), ti = day - 1;
+    var W = nameW + days * (cw + gp) + totW, H = top0 + byName.length * rh + 4;
+    var g = '<svg class="hm" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="DMs held and DMs booked, day by day, for each ADR">';
+    for (var tm = s0; tm <= parse(Q.end);) { var dt = new Date(tm), di = Math.round((tm - s0) / DAY); g += '<text class="hm-m" x="' + (nameW + di * (cw + gp)) + '" y="13">' + MONTH[dt.getUTCMonth()] + '</text>'; tm = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 1); }
+    byName.forEach(function (p, r) {
+      var y = top0 + r * rh, held = 0, ahead = 0;
+      g += '<g class="lk" data-who="' + esc(p.name) + '"><text class="hm-n" x="0" y="' + (y + 17) + '">' + esc(p.name) + '</text>';
+      for (var i = 0; i < days; i++) {
+        var d = iso(s0 + i * DAY), dw = new Date(s0 + i * DAY).getUTCDay(), c = cellFor(p, d, i, ti);
+        if (i <= ti) held += c.vh;
+        if (i >= ti) ahead += c.vb;
+        g += '<rect class="hc ' + c.cls + (dw === 0 || dw === 6 ? ' we' : '') + (i === ti ? ' td' : '') + '" x="' + (nameW + i * (cw + gp)) + '" y="' + (y + 4) + '" width="' + cw + '" height="' + (rh - 8) + '" rx="2.5" style="--d:' + (i * 8) + 'ms" data-tip="' + esc(c.tip) + '"/>';
+      }
+      g += '<text class="hm-t" x="' + (W - totW + 14) + '" y="' + (y + 17) + '"><tspan class="hm-th">' + held + '</tspan> held · <tspan class="hm-tb">' + ahead + '</tspan> ahead</text></g>';
+    });
+    var tx = nameW + ti * (cw + gp) + cw / 2;
+    g += '<line class="hm-today" x1="' + tx + '" x2="' + tx + '" y1="18" y2="' + (H - 1) + '"/><text class="hm-tl" x="' + (tx + 6) + '" y="25">today</text>';
+    return '<div class="hm-wrap">' + g + '</svg></div>';
+  }
+  function heatKey() {
+    return '<div class="hm-key"><span>DMs held<span class="sw">' + [1, 2, 3, 4, 5].map(function (n) { return '<i class="h' + n + '"></i>'; }).join('') + '</span>1 to 5 or more</span><span><span class="sw"><i class="b2"></i></span>DMs booked ahead</span><span>weekends lighter · hover a square for the day</span></div>';
+  }
+  // one ADR's quarter as a calendar: a column for each week, a row for each weekday
+  function calendar(p) {
+    var s0 = parse(Q.start), e0 = parse(Q.end), ti = day - 1, mon0 = s0 - ((new Date(s0).getUTCDay() + 6) % 7) * DAY;
+    var cols = Math.floor((e0 - mon0) / DAY / 7) + 1, cs = 16, gp = 3, lw = 32, tp = 20;
+    var W = lw + cols * (cs + gp), H = tp + 7 * (cs + gp);
+    var g = '<svg class="cal" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(p.name + ': DMs held and booked, day by day') + '">';
+    ['Mon', '', 'Wed', '', 'Fri', '', 'Sun'].forEach(function (l, r) { if (l) g += '<text class="cal-d" x="0" y="' + (tp + r * (cs + gp) + 12) + '">' + l + '</text>'; });
+    for (var tm = s0; tm <= e0;) { var dt = new Date(tm), c0 = Math.floor((tm - mon0) / DAY / 7); g += '<text class="cal-m" x="' + (lw + c0 * (cs + gp)) + '" y="12">' + MON[dt.getUTCMonth()] + '</text>'; tm = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 1); }
+    for (var i = 0; i < days; i++) {
+      var t = s0 + i * DAY, d = iso(t), col = Math.floor((t - mon0) / DAY / 7), row = (new Date(t).getUTCDay() + 6) % 7, c = cellFor(p, d, i, ti);
+      g += '<rect class="hc ' + c.cls + (row >= 5 ? ' we' : '') + (i === ti ? ' td' : '') + '" x="' + (lw + col * (cs + gp)) + '" y="' + (tp + row * (cs + gp)) + '" width="' + cs + '" height="' + cs + '" rx="3.5" style="--d:' + (col * 40 + row * 10) + 'ms" data-tip="' + esc(c.tip) + '"/>';
+    }
+    return g + '</svg>';
+  }
+  // ---------- every opportunity as a bubble: grouped by ADR, sized by est. ARR, coloured by stage ----------
+  function packCluster(items) {
+    var placed = [];
+    items.forEach(function (it) {
+      if (!placed.length) { it.x = 0; it.y = 0; placed.push(it); return; }
+      for (var n = 1; n < 6000; n++) {
+        var a = n * 0.3, rr = 1.2 * a, x = rr * Math.cos(a), y = rr * Math.sin(a), ok = true;
+        for (var j = 0; j < placed.length; j++) { var q = placed[j], dx = q.x - x, dy = q.y - y, m = q.r + it.r + 3; if (dx * dx + dy * dy < m * m) { ok = false; break; } }
+        if (ok) { it.x = x; it.y = y; placed.push(it); return; }
+      }
+      it.x = 0; it.y = 0; placed.push(it);
+    });
+    var x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    placed.forEach(function (q) { x0 = Math.min(x0, q.x - q.r); x1 = Math.max(x1, q.x + q.r); y0 = Math.min(y0, q.y - q.r); y1 = Math.max(y1, q.y + q.r); });
+    placed.forEach(function (q) { q.x -= (x0 + x1) / 2; q.y -= (y0 + y1) / 2; });
+    return { items: placed, w: x1 - x0, h: y1 - y0 };
+  }
+  function bubbles() {
+    var maxA = Math.max(1, Math.max.apply(null, D.opps.map(function (o) { return o.arr || 0; })));
+    var cols = window.innerWidth < 760 ? 2 : 4, cellW = cols === 2 ? 200 : 300, top0 = 6;
+    var groups = byName.map(function (p) {
+      var items = p.list.slice().sort(function (a, b) { return (b.arr || 0) - (a.arr || 0) || (a.account < b.account ? -1 : 1); })
+        .map(function (o) { return { o: o, r: Math.max(8, 36 * Math.sqrt((o.arr || 0) / maxA)) }; });
+      return { p: p, pk: packCluster(items), arr: p.list.reduce(function (a, o) { return a + (o.arr || 0); }, 0) };
+    });
+    var maxH = 60;
+    groups.forEach(function (gr) { maxH = Math.max(maxH, gr.pk.h); });
+    var cellH = maxH + 62, W = cols * cellW, H = Math.ceil(groups.length / cols) * cellH + top0;
+    var svg = '<svg class="bm-s" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Every opportunity opened this quarter, one bubble each, grouped by ADR, sized by est. ARR and coloured by stage">';
+    groups.forEach(function (gr, gi) {
+      var cx = (gi % cols) * cellW + cellW / 2, y0 = top0 + Math.floor(gi / cols) * cellH, cy = y0 + maxH / 2 + 4;
+      svg += '<g class="lk bm-g" data-who="' + esc(gr.p.name) + '">';
+      if (!gr.pk.items.length) svg += '<circle class="bm-empty" cx="' + cx + '" cy="' + cy + '" r="24"/><text class="bm-et" x="' + cx + '" y="' + (cy + 4) + '" text-anchor="middle">none yet</text>';
+      gr.pk.items.forEach(function (it, ii) {
+        var o = it.o, s2 = stage(o), x = (cx + it.x).toFixed(1), y = (cy + it.y).toFixed(1);
+        var tipT = '<b>' + esc(o.account) + '</b><br>' + esc(o.name) + '<br>' + s2 + ' · est. ARR ' + num(o.arr || 0) + '<br>' + esc(first(o.adr)) + ' · opened ' + fmtS(o.opened) + (o.id && SF_OPP ? '<br>Click to open it in Salesforce' : '');
+        var inner = '<circle cx="' + x + '" cy="' + y + '" r="' + it.r.toFixed(1) + '"/>' + (it.r >= 16 ? '<text x="' + x + '" y="' + (+y + 4).toFixed(1) + '" text-anchor="middle">' + Math.round((o.arr || 0) / 1000) + 'k</text>' : '');
+        svg += o.id && SF_OPP ? '<a class="bb s-' + s2 + '" href="' + SF_OPP + encodeURIComponent(o.id) + '/view" target="_blank" rel="noopener" style="--i:' + ii + '" data-tip="' + esc(tipT) + '" aria-label="' + esc(o.account + ': ' + s2 + ', est. ARR ' + num(o.arr || 0) + '. Open in Salesforce') + '">' + inner + '</a>'
+          : '<g class="bb s-' + s2 + '" style="--i:' + ii + '" data-tip="' + esc(tipT) + '">' + inner + '</g>';
+      });
+      svg += '<text class="bm-n" x="' + cx + '" y="' + (y0 + cellH - 27) + '" text-anchor="middle">' + esc(gr.p.name) + '</text><text class="bm-v" x="' + cx + '" y="' + (y0 + cellH - 9) + '" text-anchor="middle">' + plural(gr.pk.items.length, 'opportunity', 'opportunities') + (gr.arr ? ' · ' + num(gr.arr) : '') + '</text></g>';
+    });
+    svg += '</svg>';
+    var key = '<div class="bm-l" role="group" aria-label="Show one stage">' + STAGES.map(function (s2) { return '<button class="btn bm-k" data-act="stagef" data-v="' + s2 + '" aria-pressed="' + (S.stg === s2) + '"><i class="s-' + s2 + '"></i>' + s2 + '<small>' + tot[s2] + '</small></button>'; }).join('')
+      + '<span class="bm-size" aria-hidden="true"><i style="width:10px;height:10px"></i><i style="width:16px;height:16px"></i><i style="width:24px;height:24px"></i>size = est. ARR</span></div>';
+    return key + '<div class="bm" data-stg="' + esc(S.stg) + '">' + svg + '</div>';
+  }
+  // ---------- from opened to approved ----------
+  function funnel() {
+    var all = D.opps, reached = all.filter(function (o) { return o.scope; }), appr = all.filter(function (o) { return stage(o) === 'Approved'; }), lost = all.filter(function (o) { return stage(o) === 'Lost'; });
+    function sum(l) { return l.reduce(function (a, o) { return a + (o.arr || 0); }, 0); }
+    var steps = [['Opened', all, 'f1', 'opened this quarter'], ['Reached Scope', reached, 'f2', 'with a Scope date'], ['Approved', appr, 'f3', 'approved']];
+    var h = '<div class="fn">';
+    steps.forEach(function (x, i) {
+      var n = x[1].length, w = all.length ? n / all.length * 100 : 0;
+      if (i) { var prev = steps[i - 1][1].length; h += '<div class="fn-c" aria-hidden="true"><span>' + (prev ? Math.round(n / prev * 100) : 0) + '% moved on</span></div>'; }
+      h += '<div class="fn-r" style="--i:' + i + '" tabindex="0" data-tip="' + esc('<b>' + x[0] + ': ' + n + '</b><br>' + plural(n, 'opportunity', 'opportunities') + ' ' + x[3] + '<br>est. ARR ' + num(sum(x[1]))) + '"><span class="fn-l">' + x[0] + '</span><span class="fn-bw"><span class="fn-b ' + x[2] + '" style="--w:' + Math.max(w, 9).toFixed(1) + '%"><b data-count="' + n + '">' + n + '</b></span></span><span class="fn-a">' + num(sum(x[1])) + '<small>est. ARR</small></span></div>';
+    });
+    h += '</div><p class="ex-note">' + (lost.length ? '<i class="lostdot"></i>' + plural(lost.length, 'opportunity', 'opportunities') + ' lost (est. ARR ' + num(sum(lost)) + '). ' : '') + 'Opportunities opened this quarter. ' + SRC + '’s Scope NWLs (' + team.s.scope.a + ') count every workload qualified this quarter, whenever it was opened.</p>';
+    return h;
+  }
+  // ---------- each ADR: meetings booked ahead and opportunities by stage ----------
+  function lanes() {
+    var h = '<div class="ln" role="table" aria-label="Booked ahead and opportunities by ADR"><div class="ln-r ln-h" role="row"><span role="columnheader">ADR</span><span role="columnheader">DMs booked ahead</span><span role="columnheader">Opportunities by stage</span></div>';
+    byNeed.forEach(function (p, i) {
+      var dots = '', sq = '';
+      for (var j = 0; j < Math.min(p.b, 18); j++) dots += '<i style="--j:' + j + '"></i>';
+      STAGES.forEach(function (s2) { for (var j2 = 0; j2 < p[s2]; j2++) sq += '<i class="s-' + s2 + '"></i>'; });
+      h += '<div class="ln-r lk rowlink" role="row" style="--i:' + i + '" data-who="' + esc(p.name) + '" data-act="person" data-v="' + esc(p.name) + '" tabindex="0">'
+        + '<span class="ln-n" role="rowheader">' + av(p) + '<b>' + esc(p.name) + '</b></span>'
+        + '<span class="ln-b" role="cell" data-l="Booked ahead" data-tip="' + esc('<b>' + esc(p.name) + '</b><br>' + plural(p.b, 'DM', 'DMs') + ' booked ahead, ' + p.n7 + ' in the next 7 days') + '"><span class="ln-dots">' + (p.b ? dots + (p.b > 18 ? '<em>+' + (p.b - 18) + '</em>' : '') : '<span class="ln-zero">none booked</span>') + '</span><b class="ln-k">' + p.b + '</b><small>' + p.n7 + ' in 7 days</small></span>'
+        + '<span class="ln-o" role="cell" data-l="Opportunities" data-tip="' + esc('<b>' + esc(p.name) + '</b><br>' + (p.opps ? STAGES.filter(function (s2) { return p[s2]; }).map(function (s2) { return p[s2] + ' at ' + s2; }).join(' · ') : 'no opportunities this quarter')) + '"><span class="ln-sq">' + (p.opps ? sq : '<span class="ln-zero">none yet</span>') + '</span><b class="ln-k">' + p.opps + '</b></span></div>';
+    });
+    return h + '</div>';
+  }
+  function hero(left, right, cls) {
+    return '<section class="hx' + (cls ? ' ' + cls : '') + '"><div class="hx-bg" aria-hidden="true"><i></i><i></i><i></i></div><div class="hx-in"><div class="hx-l">' + left + '</div>' + (right ? '<div class="hx-r">' + right + '</div>' : '') + '</div></section>';
+  }
+
+  // ---------- the four pages ----------
+  function viewOverview() {
+    var h = hero('<p class="eyebrow">' + fmtLong(D.today) + ' · ' + esc(Q.name) + ' · ' + people.length + ' ADRs</p><h1 class="hello">' + greet() + (MGR ? ', ' + MGR : '') + '</h1>' + story(), '<div class="qbox">' + timeline() + clocks() + '</div>', 'hx-ov');
+    h += '<section class="rings" aria-label="The team against the targets">' + KEYS.map(ringCard).join('') + '</section>';
+    h += '<p class="rk-key"><span><i class="k-o"></i>thick ring: so far (green ahead, orange behind)</span><span><i class="k-p"></i>thin ring and mark: where it should be today</span><span>click a ring to compare the ADRs on it</span></p>';
+    var al = alerts();
+    if (al.length) h += '<section class="sec"><div class="sec-h"><h2>Needs a look</h2><p>the three things to look at today</p></div><div class="alerts">' + al.map(function (a, i) {
+      return '<button class="al-r" style="--i:' + i + '" data-act="go" data-v="' + esc(a.go) + '"><span class="al-b">' + IC.bell + '</span><span class="al-t"><b>' + esc(a.t) + '</b><span>' + esc(a.w) + '</span></span><span class="al-go" aria-hidden="true">' + IC.right + '</span></button>';
+    }).join('') + '</div></section>';
+    h += '<section class="sec grid-sd"><div class="card pad"><div class="sec-h"><h2>Where everyone stands</h2><p>each ADR against their own forecast · click a name for the 1:1 page</p></div>' + standings() + '</div>'
+      + '<div class="card pad"><div class="sec-h"><h2>All four numbers</h2><p>most behind first</p></div>' + matrix() + '</div></section>';
+    h += '<section class="sec"><div class="sec-h"><h2>Quarter trend</h2><p>the team’s line against the line where it should be</p></div><div class="card pad trbox">' + trendChart() + '</div></section>';
+    h += '<section class="sec"><div class="sec-h"><h2>Day by day</h2><p>DMs held so far and DMs booked ahead, for each ADR</p></div><div class="card pad">' + heat() + heatKey() + '</div></section>';
+    h += '<section class="sec grid2"><div class="card pad">' + sinceCard() + '</div><div class="card pad">' + winsCard() + '</div></section>';
+    return h;
+  }
+  function weekCard() {
+    var w = weekAhead(), max = Math.max(1, Math.max.apply(null, w.map(function (x) { return x.n; }))), sum = w.reduce(function (a, x) { return a + x.n; }, 0), later = tot.b - sum;
+    var h = '<div class="sec-h" style="margin:0 0 10px"><h2>Week ahead</h2><p><b>' + sum + '</b> DMs booked in the next 14 days' + (later > 0 ? ', ' + later + ' more after ' + fmtS(w[13].d) : '') + '</p></div><div class="wk" role="list">';
+    h += w.map(function (x, i) {
+      var dw = new Date(parse(x.d)).getUTCDay(), we = dw === 0 || dw === 6;
+      var tipT = '<b>' + wd(x.d) + ' ' + fmtS(x.d) + ': ' + plural(x.n, 'DM', 'DMs') + '</b>' + (x.who.length ? '<br>' + x.who.map(function (y) { return esc(y.p.first) + ' ' + y.n; }).join(' · ') : '<br>Nothing booked');
+      return '<div class="wk-c' + (i === 0 ? ' today' : '') + (we ? ' we' : '') + '" role="listitem" tabindex="0" data-tip="' + esc(tipT) + '" aria-label="' + esc(wd(x.d) + ' ' + fmtS(x.d) + ', ' + plural(x.n, 'DM', 'DMs')) + '"><span class="wk-n' + (x.n ? '' : ' z') + '">' + x.n + '</span><span class="wk-b"><i style="height:' + (x.n ? Math.max(5, x.n / max * 100) : 0).toFixed(1) + '%;--i:' + i + '"></i></span><span class="wk-d">' + wd(x.d).slice(0, 2) + '<br>' + (+x.d.slice(8)) + '</span></div>';
+    }).join('') + '</div>';
+    return h + '<p class="ex-note">Hover a day to see who. Saturdays and Sundays are lighter.</p>';
+  }
+  function viewPipeline() {
+    var none = people.filter(function (x) { return x.b === 0; }).map(function (x) { return esc(x.first); });
+    var noOpp = people.filter(function (x) { return x.opps === 0; }).map(function (x) { return esc(x.first); });
+    var s2 = [];
+    if (none.length) s2.push(andList(none) + (none.length > 1 ? ' have' : ' has') + ' none booked.');
+    if (noOpp.length) s2.push(andList(noOpp) + (noOpp.length > 1 ? ' have' : ' has') + ' no opportunities opened this quarter.');
+    var stats = '<div class="hx-stats"><div><b data-count="' + D.opps.length + '">' + D.opps.length + '</b><span>opportunities opened</span></div><div><b data-count="' + Math.round(tot.arr) + '" data-fmt="1">' + num(tot.arr) + '</b><span>est. ARR</span></div><div><b data-count="' + tot.b + '">' + tot.b + '</b><span>DMs booked ahead</span></div></div>';
+    var h = hero('<p class="eyebrow">Meetings and pipeline · ' + esc(Q.name) + '</p><p class="story">' + plural(tot.b, 'DM', 'DMs') + ' booked ahead, ' + tot.n7 + ' in the next 7 days.</p>' + (s2.length ? '<p class="story2">' + s2.join(' ') + '</p>' : ''), stats, 'hx-flat');
+    h += '<section class="sec grid-fn"><div class="card pad"><div class="sec-h" style="margin:0 0 8px"><h2>From opened to approved</h2><p>opportunities opened this quarter</p></div>' + funnel() + '</div><div class="card pad">' + weekCard() + '</div></section>';
+    h += '<section class="sec"><div class="sec-h"><h2>Every opportunity</h2><p>one bubble each, by ADR' + (SF_OPP ? ' · click a bubble to open it in Salesforce' : '') + '</p></div><div class="card pad">' + bubbles() + '</div></section>';
+    h += '<section class="sec"><div class="sec-h"><h2>ADRs</h2><p>DMs booked ahead and opportunities · click a row for the 1:1 page</p></div><div class="card pad">' + lanes() + '</div></section>';
+    h += '<section class="sec"><div class="sec-h"><h2>Opportunities</h2><p>opened this quarter</p></div><div class="card pad">' + listBlock() + '</div></section>';
+    return h;
+  }
+  function viewPeople() {
+    var p = person(S.who) || byNeed[0];
+    var h = '<div class="pp"><nav class="card pl" aria-label="ADRs"><p class="pl-cap">ADRs, most behind first</p>' + byNeed.map(function (x) {
+      var dots = KEYS.map(function (k) { return '<i class="' + x.s[k].k + '"></i>'; }).join('');
+      return '<button class="pl-it" data-act="person" data-v="' + esc(x.name) + '" aria-current="' + (x === p) + '">' + av(x) + '<span class="c-nm"><b>' + esc(x.name) + '</b><small>' + (x.nb ? 'behind on ' + x.nb : 'on track or ahead') + (x.ramping ? ' · ramping' : '') + '</small></span><span class="dots" aria-hidden="true">' + dots + '</span></button>';
+    }).join('') + '</nav>';
+    h += '<div class="card pad op">' + personPage(p) + '</div></div>';
+    return h;
+  }
+  function personPage(p) {
+    var wk = weeks(p), wmax = Math.max(1, Math.max.apply(null, wk.map(function (x) { return x.n; })));
+    var ahead = Object.keys(p.booked).filter(function (d) { return parse(d) >= T0; }).sort();
+    var top = p.list.slice().sort(function (a, b) { return (b.arr || 0) - (a.arr || 0); }).slice(0, 3);
+    var tieN = top.length === 3 ? p.list.filter(function (o) { return (o.arr || 0) === (top[2].arr || 0); }).length : 0, tieS = top.filter(function (o) { return (o.arr || 0) === (top[2].arr || 0); }).length;
+    var ah = KEYS.filter(function (k) { return p.s[k].k === 'ahead'; }), be = KEYS.filter(function (k) { return p.s[k].k === 'behind'; }), on = KEYS.filter(function (k) { return p.s[k].k === 'on'; });
+    var bits = [];
+    if (ah.length) bits.push('ahead on ' + andList(ah.map(function (k) { return LABEL[k]; })));
+    if (on.length) bits.push('on track on ' + andList(on.map(function (k) { return LABEL[k]; })));
+    if (be.length) bits.push('<span class="behind">behind on ' + andList(be.map(function (k) { return LABEL[k]; })) + '</span>');
+    var y = p.held[YD] || 0;
+    var h = '<div class="op-h">' + av(p, 'xl') + '<div><h2>' + esc(p.name) + '</h2><small>' + (p.ramping ? 'Ramping · ' : '') + 'against their own forecast · day ' + day + ' of ' + days + '</small></div></div>';
+    h += '<p class="op-story">' + esc(p.first) + ': ' + (bits.length ? bits.join(', ') : 'no forecast set') + '.</p>';
+    h += '<div class="om2">' + KEYS.map(function (k, i) {
+      var s = p.s[k], ntip = s.t && s.t > s.a ? '<b>' + LABEL[k] + '</b><br>(' + s.t + ' − ' + s.a + ') ÷ ' + weeksLeft.toFixed(1) + ' weeks left = ' + ((s.t - s.a) / weeksLeft).toFixed(1) + ' a week' : '';
+      return '<div class="om2-c ' + s.k + '" style="--i:' + i + '" tabindex="0"' + figAttrs(p, k) + '><span class="om2-g">' + ring(s, i) + '<span class="rk-c"><b data-count="' + s.a + '">' + s.a + '</b><small>' + (s.t ? 'of ' + s.t : 'no forecast') + '</small></span></span>'
+        + '<span class="om2-l">' + LABEL[k] + '</span><span class="om2-s ' + s.k + '">' + (s.k === 'none' ? 'no forecast' : s.k === 'on' ? 'on track' : GLYPH[s.k] + ' ' + s.n + ' ' + s.k) + '</span><span class="om2-n"' + (ntip ? ' data-tip="' + esc(ntip) + '"' : '') + '>' + need(s) + '</span></div>';
+    }).join('') + '</div>';
+    h += '<div class="op-grid2"><div class="op-card"><p class="op-cap">Day by day</p>' + calendar(p) + '<p class="cal-key"><i class="h2"></i>DMs held<i class="b2"></i>DMs booked ahead</p></div>';
+    h += '<div class="op-card"><p class="op-cap">DMs held, week by week</p><div class="wkb">' + wk.map(function (x, i) {
+      return '<span tabindex="0" data-tip="' + esc('<b>Week from ' + fmtS(x.a) + (x.part ? ' (so far)' : '') + '</b><br>' + plural(x.n, 'DM', 'DMs') + ' held') + '"><i style="height:' + (x.n / wmax * 100).toFixed(1) + '%;animation-delay:' + (i * 70) + 'ms"></i><em>' + x.n + '</em><small>' + fmtS(x.a).replace(' ', '<br>') + '</small></span>';
+    }).join('') + '</div></div></div>';
+    h += '<div class="op-grid"><div><p class="op-cap">Booked ahead</p><p class="op-big" data-count="' + p.b + '">' + p.b + '</p><p class="op-s">' + p.n7 + ' in the next 7 days' + (ahead.length ? '<br>next: ' + wd(ahead[0]) + ' ' + fmtS(ahead[0]) : '') + '</p></div>';
+    h += '<div><p class="op-cap">Opportunities opened this quarter</p><p class="op-big" data-count="' + p.opps + '">' + p.opps + '</p><p class="op-s">' + (p.opps ? 'now ' + STAGES.filter(function (s2) { return p[s2]; }).map(function (s2) { return p[s2] + ' at ' + s2; }).join(', ') : 'none yet') + '</p>' + (p.opps !== p.s.disc.a ? '<p class="op-s">' + SRC + '’s Discovery NWL count says ' + p.s.disc.a + ': the difference is to confirm</p>' : '') + '</div>';
+    h += '<div><p class="op-cap">Largest by est. ARR' + (tieN > tieS ? ' (' + tieN + ' tied at ' + num(top[2].arr || 0) + '; ' + tieS + ' shown)' : '') + '</p>' + (top.length ? '<ul class="top3">' + top.map(function (o) { return '<li><b>' + oppLink(o, o.account) + '</b><span>' + stage(o) + (o.arr ? ' · ' + num(o.arr) : '') + '</span></li>'; }).join('') + '</ul>' : '<p class="op-s">none yet</p>') + '</div></div>';
+    var cw = CW.length ? CW[CW.length - 1] : null, cr = cw ? cw.rows.filter(function (r) { return r.name === p.name; })[0] : null;
+    h += '<p class="ex-note">Yesterday: ' + (y ? plural(y, 'DM', 'DMs') + ' held' : 'no DMs held') + '.' + (cr && cr.commit ? ' Week of ' + fmtS(cw.week) + ': committed ' + cr.commit + (hasBkd ? ', booked ' + bookedInWeek(p, cw.week) + ' so far (' + SRC + ')' : '') + '.' : '') + ' “A week to land” is what is left of the forecast spread over the ' + weeksLeft.toFixed(1) + ' weeks to go.</p>';
+    return h;
+  }
+  function viewCommits() {
+    if (!CW.length) return '<section class="card empty"><div class="e1">No commits read yet</div><div class="e2">The script reads the ' + PLAN + ' each morning.</div></section>';
+    var w = CW[Math.min(S.week, CW.length - 1)];
+    var rows = byName.map(function (p) {
+      var r = w.rows.filter(function (x) { return x.name === p.name; })[0] || { commit: null, solo: null, results: null, booked: null };
+      var bk = hasBkd ? bookedInWeek(p, w.week) : r.booked;
+      return { p: p, commit: r.commit, solo: r.solo, typed: r.booked, booked: bk };
+    });
+    var max = Math.max(1, Math.max.apply(null, rows.map(function (r) { return Math.max(r.commit || 0, r.booked || 0); })));
+    var c = rows.reduce(function (a, r) { return a + (r.commit || 0); }, 0), b = rows.reduce(function (a, r) { return a + (r.booked || 0); }, 0);
+    var sunday = iso(parse(w.week) - DAY), saturday = iso(parse(w.week) + 5 * DAY);
+    var seg = '<div class="seg" role="group" aria-label="Week" style="flex-wrap:wrap">' + CW.map(function (x, i) { return '<button class="btn" data-act="week" data-v="' + i + '" aria-pressed="' + (i === S.week) + '">' + IC.cal + fmtS(x.week) + '</button>'; }).join('') + '</div>';
+    var right = '<div class="cm-sum"><span class="rk-g">' + ring({ k: b >= c ? 'ahead' : 'behind', a: b, t: c }, 0, true) + '<span class="rk-c"><b data-count="' + b + '">' + b + '</b><small>booked of ' + c + '</small></span></span>' + seg + '</div>';
+    var h = hero('<p class="eyebrow">Commits against results</p><p class="story">Week of ' + fmt(w.week) + ': ' + c + ' committed, ' + b + ' booked.</p><p class="story2">Commits from the ' + PLAN + ' (Monday). Booked = ' + (hasBkd ? 'DMs created in ' + SRC + ' from ' + fmtS(sunday) + ' to ' + fmtS(saturday) : 'as typed in the sheet') + '.</p>', right, 'hx-flat');
+    h += '<section class="sec card pad"><div class="ch-top"><h2 style="font-size:19px">By ADR</h2><span class="key"><i class="k-c"></i>commit<i class="k-b"></i>booked</span></div><div class="cm">';
+    h += rows.map(function (r, i) {
+      if (!r.commit) return '<div class="cm-r lk" data-who="' + esc(r.p.name) + '"><span class="cm-n">' + av(r.p) + esc(r.p.name) + '</span><span class="cm-none">no commit that week' + (r.booked ? ' · ' + r.booked + ' booked' : '') + '</span></div>';
+      var ok = (r.booked || 0) >= r.commit;
+      return '<div class="cm-r lk" data-who="' + esc(r.p.name) + '" tabindex="0" data-tip="' + esc('<b>' + esc(r.p.name) + '</b><br>Committed ' + r.commit + (r.solo != null ? ' (' + r.solo + ' solo)' : '') + ', booked ' + (r.booked == null ? 'not known' : r.booked) + (hasBkd && r.typed != null ? '<br>Typed in the sheet: ' + r.typed : '')) + '"><span class="cm-n">' + av(r.p) + esc(r.p.name) + '</span><span class="cm-bars"><i class="cm-c" style="width:' + (r.commit / max * 100).toFixed(1) + '%"></i><i class="cm-b ' + (ok ? 'ok' : 'short') + '" style="width:' + ((r.booked || 0) / max * 100).toFixed(1) + '%;animation-delay:' + (i * 60) + 'ms"></i></span><span class="cm-v">' + (r.booked == null ? 'not typed yet' : '<b class="' + (ok ? 'ahead' : 'behind') + '">' + r.booked + '</b> of ' + r.commit) + '</span></div>';
+    }).join('') + '</div><p class="ex-note">' + (hasBkd ? 'Booked counts every DM created in ' + SRC + ' that week, whatever happened to it later.' : 'In this preview “booked” is the sheet’s own typed result; on the live page it comes from ' + SRC + '.') + ' Weeks run Sunday to Saturday around the Monday in the sheet.</p></section>';
+    return h;
+  }
+
+  // ---------- the opportunity list, with its filters ----------
+  var ARR = [['50000', '50,000 and over'], ['100000', '100,000 and over']];
+  function whenOptions() {
+    var o = [['', 'Any time this quarter'], ['7', 'Last 7 days'], ['30', 'Last 30 days']];
+    for (var t = parse(Q.start); t <= Math.min(T0, parse(Q.end));) { var dt = new Date(t), y = dt.getUTCFullYear(), m = dt.getUTCMonth(); o.push(['m:' + y + '-' + ('0' + (m + 1)).slice(-2), 'In ' + MONTH[m]]); t = Date.UTC(y, m + 1, 1); }
+    o.push(['custom', 'Choose dates']);
+    return o;
+  }
+  function passes(o, skip) {
+    if (skip !== 'adr' && F.adr && o.adr !== F.adr) return false;
+    if (skip !== 'stage' && F.stage && stage(o) !== F.stage) return false;
+    if (skip !== 'arr' && F.arr && !(o.arr != null && o.arr >= +F.arr)) return false;
+    if (skip !== 'when' && F.when) {
+      var ago = (T0 - parse(o.opened)) / DAY;
+      if (F.when === '7' && ago > 6) return false;
+      if (F.when === '30' && ago > 29) return false;
+      if (F.when.indexOf('m:') === 0 && o.opened.slice(0, 7) !== F.when.slice(2)) return false;
+      if (F.when === 'custom' && ((F.from && o.opened < F.from) || (F.to && o.opened > F.to))) return false;
+    }
+    if (skip !== 'text' && F.text) { var w = F.text.trim().toLowerCase(); if (w && (o.account + ' ' + o.name).toLowerCase().indexOf(w) < 0) return false; }
+    return true;
+  }
+  function rList() {
+    function count(skip, test) { return D.opps.filter(function (o) { return passes(o, skip) && test(o); }).length; }
+    function select(key, label, opts) {
+      var on = F[key] !== '';
+      return '<label class="f"><span>' + label + '</span><span class="selw' + (on ? ' on' : '') + '"><select data-f="' + key + '">' + opts.map(function (x) { return '<option value="' + esc(x[0]) + '"' + (F[key] === x[0] ? ' selected' : '') + '>' + esc(x[1]) + '</option>'; }).join('') + '</select>' + IC.chev + '</span></label>';
+    }
+    var any = Object.keys(F).some(function (k) { return F[k] !== ''; });
+    var h = '<div class="flt" role="group" aria-label="Filter the opportunities">';
+    h += select('adr', 'ADR', [['', 'All ADRs (' + count('adr', function () { return true; }) + ')']].concat(byName.map(function (p) { return [p.name, p.name + ' (' + count('adr', function (o) { return o.adr === p.name; }) + ')']; })));
+    h += select('when', 'Opened', whenOptions());
+    if (F.when === 'custom') ['from', 'to'].forEach(function (k) { h += '<label class="f"><span>' + (k === 'from' ? 'From' : 'To') + '</span><input type="date" data-f="' + k + '" class="' + (F[k] ? 'on' : '') + '" value="' + F[k] + '" min="' + Q.start + '" max="' + iso(Math.min(T0, parse(Q.end))) + '"></label>'; });
+    h += select('stage', 'Stage', [['', 'All stages (' + count('stage', function () { return true; }) + ')']].concat(STAGES.map(function (s2) { return [s2, s2 + ' (' + count('stage', function (o) { return stage(o) === s2; }) + ')']; })));
+    h += select('arr', 'Est. ARR', [['', 'Any amount']].concat(ARR));
+    h += '<label class="f"><span>Find</span><input type="search" data-f="text" class="' + (F.text ? 'on' : '') + '" value="' + esc(F.text) + '" placeholder="Account or opportunity" autocomplete="off"></label>';
+    if (any) h += '<button class="btn" data-act="clear">' + IC.clear + '<span>Clear filters</span></button>';
+    h += '</div>';
+    var rows = D.opps.filter(function (o) { return passes(o); }).sort(function (x, y) { return x.opened < y.opened ? 1 : x.opened > y.opened ? -1 : 0; });
+    var arr = rows.reduce(function (a, o) { return a + (o.arr || 0); }, 0), sc = {};
+    STAGES.forEach(function (s2) { sc[s2] = 0; }); rows.forEach(function (o) { sc[stage(o)]++; });
+    if (!rows.length) return h + '<p class="nomatch" data-rows="0">No opportunities match these filters.</p>';
+    h += '<p class="fsum" data-rows="' + rows.length + '"><b>' + rows.length + '</b>' + (rows.length < D.opps.length ? ' of ' + D.opps.length : '') + (rows.length === 1 ? ' opportunity' : ' opportunities') + ' · <b>' + num(arr) + '</b> est. ARR · ' + STAGES.filter(function (s2) { return sc[s2]; }).map(function (s2) { return sc[s2] + ' ' + s2; }).join(', ') + '</p>';
+    h += '<div class="tw"><table class="ot"><thead><tr><th>Opened</th><th>Account</th><th>Opportunity name</th><th>ADR</th><th>Stage</th><th class="n">Est. ARR</th></tr></thead><tbody>' + rows.map(function (o) {
+      var s2 = stage(o);
+      return '<tr><td class="nw">' + fmt(o.opened) + '</td><td>' + esc(o.account) + '</td><td>' + oppLink(o, o.name) + '</td><td class="nw">' + esc(o.adr) + '</td><td class="st-' + s2.toLowerCase() + '">' + s2 + '</td><td class="n">' + (o.arr == null ? '' : num(o.arr)) + '</td></tr>';
+    }).join('') + '</tbody></table></div>';
+    return h;
+  }
+  function listBlock() {
+    var h = '<button class="btn listbtn" style="margin-top:0" data-act="list" aria-expanded="' + !!S.list + '">' + IC.list + '<span>' + (S.list ? 'Hide the list' : 'List all ' + plural(D.opps.length, 'opportunity', 'opportunities')) + '</span></button>';
+    if (S.list) h += '<div class="opps">' + rList() + '</div>';
+    return h;
+  }
+  function drawList(focusKey, caret) {
+    var box = document.querySelector('.opps');
+    if (!box) return;
+    box.innerHTML = rList();
+    var el = focusKey && box.querySelector('[data-f="' + focusKey + '"]');
+    if (el) { el.focus({ preventScroll: true }); if (caret != null && el.setSelectionRange) el.setSelectionRange(caret, caret); }
+  }
+
+  // ---------- the frame: top bar, notice, info drawer, footer ----------
+  function top() {
+    var st0 = D.status || {}, cls = st0.state === 'error' ? ' err' : st0.state === 'not_updated_today' ? ' warn' : '';
+    var nav = [['overview', IC.home, 'Overview'], ['pipeline', IC.pipe, 'Pipeline'], ['people', IC.people, '1:1 pages'], ['commits', IC.commit, 'Commits']];
+    var h = '<header class="top"><div class="top-in"><div class="brand"><span class="logo">' + IC.logo + '</span><span><b>Team control room</b><small>' + (D.manager ? esc(D.manager) + '’s ADRs' : 'The team’s ADRs') + '</small></span></div>';
+    h += '<nav class="nav" aria-label="Pages">' + nav.map(function (n) { return '<button class="navb" data-act="view" data-v="' + n[0] + '"' + (S.view === n[0] ? ' aria-current="page"' : '') + '>' + n[1] + '<span>' + n[2] + '</span></button>'; }).join('') + '</nav>';
+    h += '<div class="top-r"><span class="fresh' + cls + '" data-tip="' + esc('<b>Numbers from ' + SRC + '</b><br>' + (D.asOf || '') + (st0.message ? '<br>' + esc(st0.message) : '')) + '" tabindex="0"><i aria-hidden="true"></i><span class="long">Updated </span><span class="dt">' + esc(D.asOfShort || '') + '</span></span>';
+    h += '<div class="menu"><button class="btn" data-act="qmenu" aria-haspopup="true" aria-expanded="' + S.qmenu + '">' + IC.cal + '<span>' + esc(D.quarters[S.q].name) + '</span>' + IC.chev + '</button>';
+    if (S.qmenu) h += '<div class="pop" role="group" aria-label="Quarter">' + D.quarters.map(function (x, i) { return '<button class="btn" data-act="q" data-v="' + i + '" aria-pressed="' + (S.q === i) + '">' + IC.cal + esc(x.name) + ' <small>' + (parse(x.start) > T0 ? 'not started' : parse(x.end) < T0 ? 'ended' : 'now') + '</small></button>'; }).join('') + '</div>';
+    h += '</div><button class="btn setb" data-act="settings" aria-expanded="' + S.settings + '" aria-label="Settings: targets and forecasts" data-tip="Settings: targets and forecasts">' + IC.gear + '<span>Settings</span></button>';
+    h += '<button class="btn sq" data-act="info" aria-label="How the numbers are worked out" data-tip="How the numbers are worked out">' + IC.info + '</button>';
+    var dark = document.documentElement.classList.contains('dark');
+    h += '<button class="btn sq" data-act="dark" aria-pressed="' + dark + '" aria-label="' + (dark ? 'Light look' : 'Dark look') + '" data-tip="' + (dark ? 'Light look' : 'Dark look') + '">' + (dark ? IC.sun : IC.moon) + '</button></div></div></header>';
+    return h;
+  }
+  function notice() {
+    var st0 = D.status || {};
+    if (st0.state === 'not_updated_today') return '<div class="notice">' + IC.warn + '<span><b>Not updated today.</b> The morning email from ' + SRC + ' has not arrived yet, so these are the numbers from ' + esc(D.asOf || 'the last update') + '.</span></div>';
+    if (st0.state === 'error') return '<div class="notice err">' + IC.warn + '<span><b>The last update did not work.</b> ' + esc(st0.message || '') + ' These are the numbers from ' + esc(D.asOf || 'the last good update') + '.</span></div>';
+    return '';
+  }
+  function info() {
+    return '<div class="scrim" data-act="info"></div><aside class="drawer" role="dialog" aria-label="How the numbers are worked out"><button class="btn sq x" data-act="info" aria-label="Close">' + IC.clear + '</button><h2>How the numbers are worked out</h2>'
+      + '<h3>Green ▲ and amber ▼</h3><p>Each number is compared with where it should be today, with the target spread evenly over the quarter (day ' + day + ' of ' + days + '). Within half a unit counts as on track. The bar shows how far along each number is; the mark on it is where it should be today.</p>'
+      + '<h3>Team and ADRs</h3><p>The team is measured against ' + (MGR ? MGR + '’s' : 'the manager’s') + ' quarter targets, each ADR against their own forecast (the ' + FCS + '). No forecast means the forecast for that target is 0. Ramping is the ramp status in ' + SRC + '.</p>'
+      + '<h3>Counts</h3><p>DMs include XDR DMs. Discovery NWLs are workloads created in the quarter; Scope NWLs are workloads qualified in the quarter (' + SRC + '’s own definitions). Booked ahead counts upcoming DMs; the week ahead shows them by day.</p>'
+      + '<h3>A week to land</h3><p>What is left of the target or forecast, spread over the ' + weeksLeft.toFixed(1) + ' weeks to go.</p>'
+      + '<h3>Commits</h3><p>Monday commits come from the ' + PLAN + '. Booked counts the DMs created in ' + SRC + ' in that week (Sunday to Saturday).</p>'
+      + '<h3>Where the numbers come from</h3><p>' + SRC + ' in CRM Analytics, through a daily email the script reads before 6 am ' + esc(D.tzLabel || 'Barcelona') + ' time. ' + esc(D.asOf || '') + '.</p></aside>';
+  }
+  // ---------- targets and forecasts (Settings) ----------
+  var LIVE_SERVER = !!(window.google && window.google.script && window.google.script.run);
+  function canEdit() { return D.canEdit !== false; }
+  function forecastRows() {
+    if (D.forecastsTable && D.forecastsTable.length) return D.forecastsTable.map(function (r) { return { name: r.name, dm: r.dm || 0, xdr: r.xdr || 0, disc: r.disc || 0, scope: r.scope || 0 }; });
+    return D.adrs.slice().sort(function (a, b) { return a.name < b.name ? -1 : 1; }).map(function (a) { var f = a.forecast || {}; return { name: a.name, dm: f.dm || 0, xdr: f.xdr || 0, disc: f.disc || 0, scope: f.scope || 0 }; });
+  }
+  function settingsDrawer() {
+    var q0 = D.quarters[0], q1 = D.quarters[1] || { name: '', start: '', end: '' }, tg = q0.targets || {}, dis = canEdit() ? '' : ' disabled';
+    function inp(k, label, v, type) { return '<label class="sf"><span>' + label + '</span><input type="' + (type || 'text') + '" data-set="' + k + '" value="' + esc(v || '') + '"' + dis + '></label>'; }
+    var h = '<div class="scrim" data-act="settings"></div><aside class="drawer wide" role="dialog" aria-label="Targets and forecasts"><button class="btn sq x" data-act="settings" aria-label="Close">' + IC.clear + '</button>';
+    h += '<h2>Targets and forecasts</h2><p class="cap">' + (LIVE_SERVER ? (canEdit() ? 'Saved to the Google Sheet behind this page; the page shows the change straight away.' : 'Only the people on the editors list can change these.') : 'Preview on this Mac: a change shows on this page until you reload it. Nothing is saved.') + '</p>';
+    h += '<h3>This quarter</h3><div class="sgrid3">' + inp('q_name', 'Name', q0.name) + inp('q_start', 'First day', q0.start, 'date') + inp('q_end', 'Last day', q0.end, 'date') + '</div>';
+    h += '<h3>' + (MGR ? MGR + '’s targets' : 'Team targets') + ' for this quarter</h3><div class="sgrid4">' + KEYS.map(function (k) { return inp('t_' + k, LABEL[k], String(tg[k] || 0), 'number'); }).join('') + '</div>';
+    h += '<h3>Each ADR’s forecast for this quarter</h3><div class="tw"><table class="ft"><thead><tr><th>ADR</th>' + KEYS.map(function (k) { return '<th>' + LABEL[k] + '</th>'; }).join('') + '</tr></thead><tbody>'
+      + forecastRows().map(function (r) { return '<tr data-name="' + esc(r.name) + '"><td class="nw">' + esc(r.name) + '</td>' + KEYS.map(function (k) { return '<td><input type="number" min="0" step="1" data-fc="' + k + '" value="' + (r[k] || 0) + '" aria-label="' + esc(r.name + ', ' + LABEL[k]) + '"' + dis + '></td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>';
+    h += '<p class="cap" style="margin-top:6px">A forecast of 0 shows as “no forecast”. To add or remove an ADR, use the Forecasts tab in the sheet.</p>';
+    h += '<h3>Next quarter</h3><div class="sgrid3">' + inp('n_name', 'Name', q1.name) + inp('n_start', 'First day', q1.start, 'date') + inp('n_end', 'Last day', q1.end, 'date') + '</div>';
+    h += '<p class="setmsg" role="status">' + esc(S.setMsg || '') + '</p><div class="setbtns"><button class="btn solid" data-act="savesettings"' + dis + '>' + IC.save + '<span>Save</span></button><button class="btn" data-act="settings">' + IC.clear + '<span>Cancel</span></button></div></aside>';
+    return h;
+  }
+  function readSettings() {
+    function g(k) { var el = document.querySelector('[data-set="' + k + '"]'); return el ? el.value.trim() : ''; }
+    var x = { quarter_name: g('q_name'), quarter_start: g('q_start'), quarter_end: g('q_end'), next_quarter_name: g('n_name'), next_quarter_start: g('n_start'), next_quarter_end: g('n_end'), targets: {}, forecasts: [] };
+    function n(v) { return v === '' ? NaN : Number(v); }
+    KEYS.forEach(function (k) { x.targets[k] = n(g('t_' + k)); });
+    document.querySelectorAll('.ft tbody tr').forEach(function (tr) { var r = { name: tr.dataset.name }; KEYS.forEach(function (k) { r[k] = n(tr.querySelector('[data-fc="' + k + '"]').value.trim()); }); x.forecasts.push(r); });
+    return x;
+  }
+  function checkSettings(x) {
+    var p = [], re = /^\d{4}-\d{2}-\d{2}$/;
+    function whole(v) { return isFinite(v) && v >= 0 && v <= 100000 && Math.floor(v) === v; }
+    if (!x.quarter_name) p.push('the quarter needs a name');
+    if (!re.test(x.quarter_start) || !re.test(x.quarter_end)) p.push('the quarter’s dates are missing');
+    else if (x.quarter_start >= x.quarter_end) p.push('the quarter must end after it starts');
+    if (x.next_quarter_start && x.next_quarter_start <= x.quarter_end) p.push('the next quarter must start after this one ends');
+    if (KEYS.some(function (k) { return !whole(x.targets[k]); })) p.push('targets must be whole numbers, 0 or more (no empty boxes)');
+    if (x.forecasts.some(function (r) { return KEYS.some(function (k) { return !whole(r[k]); }); })) p.push('forecasts must be whole numbers, 0 or more (no empty boxes)');
+    return p;
+  }
+  function withSettings(x) {
+    var nd = JSON.parse(JSON.stringify(D));
+    nd.quarters[0].name = x.quarter_name; nd.quarters[0].start = x.quarter_start; nd.quarters[0].end = x.quarter_end; nd.quarters[0].targets = x.targets;
+    if (nd.quarters[1]) { nd.quarters[1].name = x.next_quarter_name; nd.quarters[1].start = x.next_quarter_start; nd.quarters[1].end = x.next_quarter_end; }
+    nd.adrs.forEach(function (a) { var f = x.forecasts.filter(function (r) { return r.name === a.name; })[0]; if (f) a.forecast = { dm: f.dm, xdr: f.xdr, disc: f.disc, scope: f.scope }; });
+    nd.forecastsTable = x.forecasts;
+    return nd;
+  }
+  function toast(t) {
+    var el = document.getElementById('toast');
+    if (!el) { el = document.createElement('div'); el.id = 'toast'; el.setAttribute('role', 'status'); document.body.appendChild(el); }
+    el.textContent = t; el.classList.add('show');
+    clearTimeout(window.__tcrToast); window.__tcrToast = setTimeout(function () { el.classList.remove('show'); }, 2600);
+  }
+  function saveSettings(btn) {
+    var x = readSettings(), pr = checkSettings(x);
+    if (pr.length) { var m = document.querySelector('.setmsg'); if (m) m.textContent = 'Not saved: ' + pr.join('; ') + '.'; return; }
+    if (!LIVE_SERVER) { var keepV = S.view; window.TCR_REBOOT(withSettings(x), { view: keepV }); toast('Changed on this page (preview: not saved)'); return; }
+    btn.disabled = true; var msg = document.querySelector('.setmsg'); if (msg) msg.textContent = 'Saving';
+    window.google.script.run.withSuccessHandler(function (res) {
+      if (res && res.ok && res.payload) { window.TCR_REBOOT(res.payload, { view: S.view }); toast('Saved'); }
+      else { btn.disabled = false; if (msg) msg.textContent = 'Not saved: ' + ((res && (res.problems || [res.message])) || ['no answer']).join('; ') + '.'; }
+    }).withFailureHandler(function (err) { btn.disabled = false; if (msg) msg.textContent = 'Not saved: ' + (err && err.message ? err.message : String(err)); }).saveSettings(x);
+  }
+  function empty() {
+    var q = D.quarters[S.q];
+    return '<section class="card empty"><div class="e1">' + esc(q.name) + ' has not started</div><div class="e2">' + fmtS(q.start) + ' to ' + fmt(q.end) + '. No targets or results yet.</div><button class="btn solid" data-act="q" data-v="0">' + IC.back + '<span>Back to ' + esc(D.quarters[0].name) + '</span></button></section>';
+  }
+  var V = { overview: viewOverview, pipeline: viewPipeline, people: viewPeople, commits: viewCommits };
+  // ---------- the clocks: the team's places, live, on the 12-hour clock ----------
+  function clocks() {
+    var C = (D.clocks || []).filter(function (c) { return c && c.tz && c.label; });
+    if (!C.length) return '';
+    return '<div class="clk" role="group" aria-label="Local times">' + C.map(function (c, i) {
+      return '<div class="clk-i' + (i ? '' : ' main') + '" data-tz="' + esc(c.tz) + '"><svg viewBox="0 0 32 32" aria-hidden="true">'
+        + '<circle class="fc" cx="16" cy="16" r="13.5"/><line class="hh" x1="16" y1="16" x2="16" y2="9.5"/>'
+        + '<line class="mm" x1="16" y1="16" x2="16" y2="5.5"/><circle class="pv" cx="16" cy="16" r="1.6"/></svg>'
+        + '<span><b>' + esc(c.label) + '</b><em></em></span></div>';
+    }).join('') + '</div>';
+  }
+  function tickClocks() {
+    var now = new Date();
+    Array.prototype.forEach.call(document.querySelectorAll('.clk-i'), function (el) {
+      var h = 0, m = 0;
+      try {
+        new Intl.DateTimeFormat('en-GB', { timeZone: el.getAttribute('data-tz'), hour: 'numeric', minute: '2-digit', hourCycle: 'h23' })
+          .formatToParts(now).forEach(function (p) { if (p.type === 'hour') h = +p.value % 24; if (p.type === 'minute') m = +p.value; });
+      } catch (e) { el.style.display = 'none'; return; }
+      var t = ((h % 12) || 12) + ':' + (m < 10 ? '0' : '') + m + ' ' + (h < 12 ? 'am' : 'pm');
+      el.querySelector('em').textContent = t;
+      el.querySelector('.hh').setAttribute('transform', 'rotate(' + ((h % 12) * 30 + m / 2) + ' 16 16)');
+      el.querySelector('.mm').setAttribute('transform', 'rotate(' + (m * 6) + ' 16 16)');
+      el.setAttribute('title', el.querySelector('b').textContent + ': ' + t);
+    });
+  }
+  var clockTimer = setInterval(tickClocks, 15000);
+
+  function render(quiet) {
+    document.documentElement.classList.toggle('quiet', !!quiet);
+    var body = S.q !== 0 ? empty() : V[S.view]();
+    document.getElementById('app').innerHTML = top() + '<main class="wrap"><div class="view" data-view="' + S.view + '">' + notice() + body + '</div>'
+      + '<footer class="foot"><span>Numbers from ' + SRC + ' (CRM Analytics) · targets and forecasts from ' + (MGR ? MGR + '’s' : 'the manager’s') + ' ' + FCS + ' · commits from the ' + PLAN + '</span><span>' + esc(D.asOf || '') + '</span></footer></main>' + (S.info ? info() : '') + (S.settings ? settingsDrawer() : '');
+    bindTrend();
+    tickClocks();
+    if (!quiet) countUp();
+  }
+  function countUp() {
+    if (reduce || document.documentElement.classList.contains('static')) return;
+    var els = document.querySelectorAll('[data-count]'), t0 = null, dur = 800;
+    els.forEach(function (el) { el.textContent = '0'; });
+    function step(t) {
+      if (t0 === null) t0 = t;
+      var k = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+      els.forEach(function (el) { var v = Math.round(+el.dataset.count * e); el.textContent = el.dataset.fmt ? num(v) : String(v); });
+      if (k < 1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  }
+  function refocus(sel) { var el = document.querySelector(sel); if (el) el.focus({ preventScroll: true }); }
+  function go(view, extra) { S.view = view; S.qmenu = false; if (extra) for (var k in extra) S[k] = extra[k]; render(); window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' }); }
+
+  // ---------- one number for the whole page: the rings, the standings and the trend follow it ----------
+  function animIn(root, sel, kf, step, dur) {
+    if (reduce || document.documentElement.classList.contains('static') || !root) return;
+    root.querySelectorAll(sel).forEach(function (el, i) { if (el.animate) el.animate(kf, { duration: dur || 700, delay: i * (step || 0), easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'backwards' }); });
+  }
+  function setMetric(k) {
+    if (!LABEL[k]) return;
+    S.metric = k;
+    if (dailySeries(k) || historySeries(k)) S.trend = k;
+    document.querySelectorAll('.rk').forEach(function (x) { x.setAttribute('aria-pressed', String(x.dataset.v === k)); });
+    var sd = document.querySelector('.sd');
+    if (sd) {
+      var box = document.createElement('div'); box.innerHTML = standings();
+      var nsd = box.firstChild; sd.parentNode.replaceChild(nsd, sd);
+      animIn(nsd, '.sd-r', [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], 35, 450);
+      animIn(nsd, '.sd-b', [{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], 55, 800);
+    }
+    var tb = document.querySelector('.trbox');
+    if (tb && tb.querySelector('.trw') && tb.querySelector('.trw').dataset.trend !== S.trend) {
+      tb.innerHTML = trendChart(); bindTrend();
+      animIn(tb, '.real', [{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], 0, 1300);
+      animIn(tb, '.gap-up, .gap-dn', [{ opacity: 0 }, { opacity: 1 }], 0, 900);
+    }
+  }
+
+  // ---------- events ----------
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('[data-act]');
+    if (!b) { if (S.qmenu) { S.qmenu = false; render(true); } return; }
+    var act = b.dataset.act, v = b.dataset.v;
+    if (b.disabled) return;
+    if (act === 'view') { go(v); refocus('[data-act="view"][data-v="' + v + '"]'); }
+    else if (act === 'person') { go('people', { who: v }); refocus('.pl-it[aria-current="true"]'); }
+    else if (act === 'go') {
+      if (v.indexOf('person:') === 0) go('people', { who: v.slice(7) });
+      else if (v.indexOf('kpi:') === 0) { setMetric(v.slice(4)); var el = document.querySelector('[data-kpi="' + v.slice(4) + '"]'); if (el) { el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'center' }); el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); } }
+    }
+    else if (act === 'q') { S.q = +v; S.qmenu = false; render(); }
+    else if (act === 'qmenu') { S.qmenu = !S.qmenu; render(true); refocus('[data-act="qmenu"]'); }
+    else if (act === 'settings') { S.settings = !S.settings; S.info = false; S.qmenu = false; render(true); if (S.settings) refocus('.drawer [data-set="t_dm"]'); else refocus('.top [data-act="settings"]'); }
+    else if (act === 'savesettings') { saveSettings(b); }
+    else if (act === 'info') { S.info = !S.info; render(true); if (S.info) refocus('.drawer .x'); else refocus('.top [data-act="info"]'); }
+    else if (act === 'dark') { var on = document.documentElement.classList.toggle('dark'); try { localStorage.setItem('tcr-dark', on ? '1' : '0'); } catch (err) { /* storage refused */ } render(true); refocus('[data-act="dark"]'); }
+    else if (act === 'list') { S.list = !S.list; render(true); refocus('[data-act="list"]'); }
+    else if (act === 'clear') { Object.keys(F).forEach(function (k) { F[k] = ''; }); drawList('when'); }
+    else if (act === 'trend') { setMetric(v); refocus('[data-act="trend"][data-v="' + v + '"]'); }
+    else if (act === 'metric') { var inSd = !!b.closest('.sd'); setMetric(v); if (inSd) refocus('.sd [data-act="metric"][data-v="' + v + '"]'); }
+    else if (act === 'stagef') { S.stg = S.stg === v ? '' : v; var bm = document.querySelector('.bm'); if (bm) bm.setAttribute('data-stg', S.stg); document.querySelectorAll('[data-act="stagef"]').forEach(function (x) { x.setAttribute('aria-pressed', String(x.dataset.v === S.stg)); }); }
+    else if (act === 'week') { S.week = +v; render(true); refocus('[data-act="week"][data-v="' + v + '"]'); }
+    else if (act === 'wins') { S.winsAll = !S.winsAll; render(true); refocus('[data-act="wins"]'); }
+  }, SIG);
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') { if (S.settings) { S.settings = false; render(true); } else if (S.info) { S.info = false; render(true); } else if (S.qmenu) { S.qmenu = false; render(true); } }
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.classList && e.target.classList.contains('rowlink')) { e.preventDefault(); e.target.click(); }
+  }, SIG);
+  document.addEventListener('change', function (e) {
+    var k = e.target.dataset && e.target.dataset.f;
+    if (!k || k === 'text') return;
+    F[k] = e.target.value;
+    if (k === 'when' && F.when !== 'custom') { F.from = ''; F.to = ''; }
+    drawList(k);
+  }, SIG);
+  document.addEventListener('input', function (e) { if (e.target.dataset && e.target.dataset.f === 'text') { F.text = e.target.value; drawList('text', e.target.selectionStart); } }, SIG);
+
+  // hover detail
+  var tip = document.getElementById('tip');
+  function showTip(el) {
+    if (!el) { tip.classList.remove('show'); return; }
+    tip.innerHTML = el.getAttribute('data-tip');
+    var r = el.getBoundingClientRect();
+    tip.classList.add('show');
+    var x = Math.min(window.innerWidth - tip.offsetWidth - 8, Math.max(8, r.left)), y = r.bottom + 8;
+    if (y + tip.offsetHeight > window.innerHeight - 8) y = r.top - tip.offsetHeight - 8;
+    tip.style.left = x + 'px'; tip.style.top = y + 'px';
+  }
+  ['mouseover', 'focusin'].forEach(function (ev) { document.addEventListener(ev, function (e) { if (e.target.closest && e.target.closest('.hit')) return; showTip(e.target.closest && e.target.closest('[data-tip]')); }, SIG); });
+  ['mouseout', 'focusout'].forEach(function (ev) { document.addEventListener(ev, function (e) { if (e.target.closest && e.target.closest('[data-tip]')) showTip(null); }, SIG); });
+  window.addEventListener('scroll', function () { tip.classList.remove('show'); }, { passive: true, signal: ctrl.signal });
+  // hover one ADR anywhere and the page lights up that ADR everywhere
+  var hl = document.getElementById('tcr-hl'), hlWho = '';
+  if (!hl) { hl = document.createElement('style'); hl.id = 'tcr-hl'; document.head.appendChild(hl); }
+  hl.textContent = '';
+  function highlight(name) { if (name === hlWho) return; hlWho = name; hl.textContent = name ? '.lk[data-who]:not([data-who="' + name.replace(/(["\\])/g, '\\$1') + '"]){opacity:.22}' : ''; }
+  ['mouseover', 'focusin'].forEach(function (ev) { document.addEventListener(ev, function (e) { var el = e.target.closest && e.target.closest('.lk[data-who]'); highlight(el ? el.getAttribute('data-who') : ''); }, SIG); });
+
+  // starting state for screenshots and checks: #view=pipeline&list&dark&who=<name>&info&static&week=0
+  var hs = {};
+  if (!keep) location.hash.slice(1).split('&').forEach(function (kv) { if (!kv) return; var i = kv.indexOf('='); hs[i < 0 ? kv : kv.slice(0, i)] = i < 0 ? '1' : decodeURIComponent(kv.slice(i + 1)); });
+  if (hs.static) document.documentElement.classList.add('static');
+  if (hs.dark) document.documentElement.classList.add('dark');
+  if (hs.view && V[hs.view]) S.view = hs.view;
+  if (hs.list) { S.view = 'pipeline'; S.list = true; }
+  if (hs.who) { S.view = 'people'; S.who = hs.who; }
+  if (hs.info) S.info = true;
+  if (hs.week) S.week = +hs.week;
+  if (hs.settings) S.settings = true;
+  if (hs.metric && LABEL[hs.metric]) { S.metric = hs.metric; if (dailySeries(hs.metric) || historySeries(hs.metric)) S.trend = hs.metric; }
+  if (hs.stg) S.stg = hs.stg;
+  if (keep) for (var kk in keep) S[kk] = keep[kk];
+  render(!!keep);
+  window.TCR = { S: S, F: F, render: render, people: people, team: team, tot: tot };
+  return { destroy: function () { ctrl.abort(); clearInterval(clockTimer); }, S: S };
+  }
+  LIVE = boot(window.TCR_DATA);
+  window.TCR_REBOOT = function (newD, keep) { LIVE.destroy(); window.TCR_DATA = newD; LIVE = boot(newD, keep); };
+})();
+
+</script>

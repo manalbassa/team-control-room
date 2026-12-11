@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="author" content="Manal Rizq">
+<title>Your team control room</title>
+<style>
+  :root { --navy: #243168; --ink: #1D1D1B; --soft: #4A4F63; --line: #D3D8EA; --link: #0563C1; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.55 Tahoma, Verdana, sans-serif; color: var(--ink); background: #FFFFFF; }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 24px 56px; }
+  h1 { font-size: 28px; line-height: 1.25; color: var(--navy); margin: 0 0 6px; }
+  h2 { font-size: 21px; color: var(--navy); margin: 0 0 10px; }
+  p { margin: 0 0 10px; }
+  .sub { color: var(--soft); font-size: 13px; margin-bottom: 28px; }
+  a { color: var(--link); }
+  section { border-top: 1px solid var(--line); padding: 22px 0 14px; }
+  .open { display: inline-flex; align-items: center; gap: 12px; background: var(--navy); color: #FFFFFF; text-decoration: none;
+          font-size: 18px; font-weight: bold; padding: 16px 26px; border-radius: 8px; margin: 4px 0 26px; }
+  .open:hover, .open:focus { background: #1A2450; }
+  .open svg { width: 22px; height: 22px; }
+  ol.flow { list-style: none; margin: 6px 0 12px; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; }
+  ol.flow li { padding: 0 14px 0 0; }
+  ol.flow b { display: block; color: var(--navy); font-size: 17px; margin-bottom: 2px; }
+  ol.flow li + li { border-left: 1px solid var(--line); padding-left: 14px; }
+  .say { display: flex; gap: 10px; align-items: flex-start; margin: 8px 0 14px; }
+  .say code { flex: 1; display: block; font: 13px/1.5 Menlo, Consolas, monospace; background: #FFFFFF; border: 1px solid #C9CEDF;
+              border-radius: 4px; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; }
+  .copy { display: inline-flex; align-items: center; gap: 6px; background: var(--navy); color: #FFFFFF; border: 0; border-radius: 6px;
+          font: bold 13px Tahoma, Verdana, sans-serif; padding: 9px 12px; cursor: pointer; white-space: nowrap; }
+  .copy svg { width: 15px; height: 15px; }
+  ul { margin: 6px 0 10px; padding-left: 20px; }
+  li { margin: 3px 0; }
+  .foot { color: var(--soft); font-size: 13px; border-top: 1px solid var(--line); padding-top: 14px; margin-top: 10px; }
+  @media (max-width: 620px) { ol.flow { grid-template-columns: 1fr; } ol.flow li + li { border-left: 0; padding-left: 0; padding-top: 10px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Your team control room</h1>
+  <p class="sub">Set up on {{SET_UP_ON}}. Private: only you can open it.</p>
+
+  <a class="open" href="{{PAGE_URL}}" target="_blank" rel="noopener">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
+    Open the control room
+  </a>
+
+  <section>
+    <h2>Bookmark it</h2>
+    <p>Open it with the button above, then press Cmd+D (Mac) or Ctrl+D (Windows). If Google says "Sorry, unable to open the file at present", the page opened in another Google account: open it in a Chrome window where only your work account is signed in.</p>
+  </section>
+
+  <section>
+    <h2>Every morning, by itself</h2>
+    <ol class="flow">
+      <li><b>{{SUBSCRIPTION_TIME}}</b>Salesforce emails you the team's table.</li>
+      <li><b>5 to 6 am</b>The script reads the email and updates the page (Barcelona time).</li>
+      <li><b>Any time</b>You open the page and see today's numbers.</li>
+    </ol>
+    <p>Your first numbers: {{FIRST_NUMBERS}}.</p>
+  </section>
+
+  <section>
+    <h2>On the page</h2>
+    <ul>
+      <li><b>Overview:</b> the team against the quarter's targets, and where each person stands against their own forecast.</li>
+      <li><b>Pipeline</b>, <b>1:1 pages</b> and <b>Commits:</b> the opportunities, one page per person, and the weekly commits.</li>
+      <li>The gear button (top right) holds the quarter's targets and each person's forecast.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>If the page says "Not updated today"</h2>
+    <p>The morning email did not arrive or could not be read (the same goes for "The last update did not work"). Open Terminal (Mac) or PowerShell (Windows), start Claude with the first line (Mac shown; on Windows use the line from the setup guide), then paste the second.</p>
+    <div class="say"><code id="s1">mkdir -p ~/team-control-room-setup && cd ~/team-control-room-setup && claude --chrome --model claude-opus-5-5 --effort max</code><button class="copy" data-copy="s1" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>Copy</button></div>
+    <div class="say"><code id="s2">Check my team control room: download https://github.com/manalbassa/team-control-room, read SETUP.md from your copy, and follow its section "Checks and fixes".</code><button class="copy" data-copy="s2" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>Copy</button></div>
+  </section>
+
+  <section>
+    <h2>Each new quarter</h2>
+    <p>Start Claude the same way, paste this, and give it the new targets and forecasts. Claude will also need the private details file again.</p>
+    <div class="say"><code id="s3">Switch my team control room to the new quarter: download https://github.com/manalbassa/team-control-room, read SETUP.md from your copy, and follow its section "Each new quarter".</code><button class="copy" data-copy="s3" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>Copy</button></div>
+  </section>
+
+  <section>
+    <h2>Behind the page</h2>
+    <ul>
+      <li><a href="{{SHEET_URL}}" target="_blank" rel="noopener">The Google Sheet</a>: the settings, the targets, the forecasts and a log of every morning update.</li>
+      <li><a href="{{SALESFORCE_DASHBOARD_URL}}" target="_blank" rel="noopener">The Salesforce dashboard</a>: the table emailed to you each morning. Please leave it as it is.</li>
+    </ul>
+  </section>
+
+  <p class="foot">To share the page with someone later, ask Claude to follow the section "Sharing the page later" of SETUP.md. <a href="https://github.com/manalbassa/team-control-room" target="_blank" rel="noopener">The kit on GitHub</a> &middot; <a href="https://manalbassa.github.io/team-control-room/how-it-was-made.html" target="_blank" rel="noopener">How it was made</a>. Author: Manal Rizq.</p>
+</main>
+<script>
+  document.querySelectorAll('[data-copy]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var el = document.getElementById(b.getAttribute('data-copy'));
+      var done = function () { var t = b.lastChild; t.nodeValue = 'Copied'; setTimeout(function () { t.nodeValue = 'Copy'; }, 1600); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(el.textContent).then(done, function () { select(el); });
+      } else { select(el); }
+    });
+  });
+  function select(el) { var r = document.createRange(); r.selectNodeContents(el); var s = window.getSelection(); s.removeAllRanges(); s.addRange(r); }
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="author" content="Manal Rizq">
+<title>Team control room</title>
+<?!= include('Styles') ?>
+</head>
+<body>
+<div id="tip" role="tooltip"></div>
+<div id="app"></div>
+<script>window.TCR_DATA = <?!= payload ?>;</script>
+<?!= include('App') ?>
+</body>
+</html>
