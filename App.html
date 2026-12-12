@@ -570,7 +570,9 @@
     var wk = weeks(p), wmax = Math.max(1, Math.max.apply(null, wk.map(function (x) { return x.n; })));
     var ahead = Object.keys(p.booked).filter(function (d) { return parse(d) >= T0; }).sort();
     var top = p.list.slice().sort(function (a, b) { return (b.arr || 0) - (a.arr || 0); }).slice(0, 3);
-    var tieN = top.length === 3 ? p.list.filter(function (o) { return (o.arr || 0) === (top[2].arr || 0); }).length : 0, tieS = top.filter(function (o) { return (o.arr || 0) === (top[2].arr || 0); }).length;
+    // a tie only matters when there is a third opportunity: with one or two there is no top[2]
+    var third = top.length === 3 ? (top[2].arr || 0) : null;
+    var tieN = third === null ? 0 : p.list.filter(function (o) { return (o.arr || 0) === third; }).length, tieS = third === null ? 0 : top.filter(function (o) { return (o.arr || 0) === third; }).length;
     var ah = KEYS.filter(function (k) { return p.s[k].k === 'ahead'; }), be = KEYS.filter(function (k) { return p.s[k].k === 'behind'; }), on = KEYS.filter(function (k) { return p.s[k].k === 'on'; });
     var bits = [];
     if (ah.length) bits.push('ahead on ' + andList(ah.map(function (k) { return LABEL[k]; })));
