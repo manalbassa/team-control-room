@@ -4,7 +4,7 @@ A private web page that shows your team's numbers against the quarter's targets,
 
 **Start here: [the setup guide, step by step](https://manalbassa.github.io/team-control-room/setup-guide.html)** (a web page with pictures and Copy buttons). To show others what it is, open **[how it was made](https://manalbassa.github.io/team-control-room/how-it-was-made.html)**.
 
-Every morning Salesforce emails you the team's table at 4 am (Barcelona time). A small Google script reads that email between 5 and 6 am and updates the page. The page shows the time in Barcelona, Dublin, Riyadh and Dubai, and every time on it is Barcelona time, on the 12-hour clock. Nobody has to do anything.
+Every morning Salesforce emails you the team's table at 4 am (Barcelona time). A small Google script reads that email between 5 and 6 am and updates the page. The page shows the time in Barcelona, Dublin and Dubai, and every time on it is Barcelona time, on the 12-hour clock. Nobody has to do anything.
 
 Claude sets it all up for you. You sign in where asked and press four buttons.
 

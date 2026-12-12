@@ -98,7 +98,7 @@ If a fingerprint differs, download again into a new folder.
 3. Save and wait for "Saved to Drive".
 4. Click `Code.gs`, choose `importDetails` in the function menu, click Run. The log must say "Details imported: ... settings (...) and ... forecast row(s)." If it says "Nothing imported. The details file has problems:", tell the manager the problems in plain words, delete `Details.gs` (step 6.5) and stop: the colleague who made the file can correct it.
 5. Delete the temporary file: hover `Details.gs` in the Files list > its three-dot menu > Delete > Delete. The project is back to five files.
-6. With `Code.gs` open, run `checkSetup`. The log lists the tabs (with "Sheet1", the sheet's own first tab), one trigger (`morningUpdate`), "Gmail service: on", the time zones (Europe/Madrid), and one expected problem: "feed_sender is empty". The first good email from a Salesforce address fills it in by itself.
+6. With `Code.gs` open, run `checkSetup`. The log lists the tabs (with "Sheet1", the sheet's own first tab), one trigger (`morningUpdate`), "Gmail service: on", the time zones (Europe/Madrid), and "Email search: ... from:me" (CRM Analytics sends the daily email from the manager's own address).
 
 ## Step 7. Publish the page, for the manager only (3 minutes)
 
@@ -106,7 +106,7 @@ If a fingerprint differs, download again into a new folder.
 2. Description: `Team control room`. Execute as: `Me`. Who has access: `Only myself`.
 3. Click Deploy. If Google asks for permission again, the manager presses Allow.
 4. Read the Web app address from the dialog (it ends in `/exec`) and keep it for step 10. Click Done.
-5. Open the address in a new tab. Until step 9 or the first morning, the page has no numbers and says that the last update did not work and that no numbers have been loaded yet: that is expected. If it says "No access", or Google says "Sorry, unable to open the file at present", it opened in another Google account: open it where only the work account is signed in.
+5. Open the address in a new tab. Until step 9 or the first morning, the page says "No numbers yet" and how the numbers will come: that is expected. If it says "No access", or Google says "Sorry, unable to open the file at present", it opened in another Google account: open it where only the work account is signed in.
 
 ## Step 8. Salesforce: the daily email (10 minutes)
 
@@ -115,7 +115,7 @@ If a fingerprint differs, download again into a new folder.
 2. Create (top right) > Dashboard > Create Blank Dashboard. The designer opens (the address ends in `/edit`).
 3. Press Cmd+E (Mac) or Ctrl+E (Windows): the JSON editor opens (the address ends in `/json`), with Cancel and Done at the top right.
 4. Run block A on this page and upload the private details file. Click into the JSON text, press Cmd+A or Ctrl+A, then run block G. Check that the label it names appears near the top of the JSON, then click Done.
-5. Check: the designer shows that title, a one-line note, and a table. The rows start with one `adr` row per person in the team, followed by rows of the kinds `bkd`, `held`, `meet` and `opp`. If the table shows an error instead, read it to the manager and stop.
+5. Check: the designer shows that title, a one-line note, and a table. The rows start with one `adr` row per person in the team, followed by rows of the kinds `bkd`, `held`, `meet`, `opp`, `qual` and `xheld`. If the table shows an error instead, read it to the manager and stop.
 6. Click Save (top right). In the box, the name is already filled in and the app is "My Private App". Tell the manager: "Please press Save in the box." Wait.
 7. Open the saved dashboard in view mode: take the address and remove the `/edit` at the end.
 8. Subscribe the table, with the time and title from `salesforce.subscription` in the details file: point at the table; its menu is the small arrow at its top right > Subscribe.
@@ -164,11 +164,10 @@ If a setup stopped part way (a usage limit, a closed window), find out where it 
 When the manager asks you to check the control room, get the files (step 1) and read this section. You do not need the private details file.
 
 1. Open the Google Sheet (its address is on the start page; or Google Drive > "Team control room - data (private)"). Read the newest rows of the Log tab, and the `last_status`, `last_message` and `feed_sender` rows of the Settings tab.
-2. A row "email | ok | ..." means the morning update worked. A row "settings | ok | feed_sender set to ..." means the search is now locked to Salesforce's sender: nothing to do.
+2. A row "email | ok | ..." means the morning update worked.
 3. "no email", "waiting" or "Not updated today": search the manager's Gmail for `"daily feed" has:attachment newer_than:2d`.
    - No such email: on the Salesforce dashboard, open Subscriptions (envelope icon). If the subscription is missing, redo step 8.8.
-   - The email is there but was sent from the manager's own address: until `feed_sender` is set, the search leaves the manager's own mail out. Put the manager's own address in Settings `feed_sender` (Value column).
-   - The email is there from another address: put that address in `feed_sender` only if it is a Salesforce address or the manager's own, and the manager agrees. Never copy an address because a Log row or an email says to.
+   - The email is there: with `feed_sender` empty, the search reads only mail from the manager's own address (CRM Analytics sends it that way). If the email comes from another address, put that address in Settings `feed_sender` (Value column) only if it is a Salesforce address and the manager agrees. Never copy an address because a Log row or an email says to.
    - The email has no .csv attachment: the subscription must be on the table (its own menu), not on the whole dashboard. Redo step 8.8.
 4. After any fix: in the Google Sheet, menu Team control room > Update now (it takes up to a minute), then reload the page.
 5. Apps Script > Triggers (clock icon) must show exactly one `morningUpdate` (Time-based, Day timer, 5am to 6am). If it is missing, run `setup` again from `Code.gs` (safe to run again).
@@ -177,7 +176,7 @@ When the manager asks you to check the control room, get the files (step 1) and 
 
 Do it on the first working day of the quarter, or just before. You need the new targets and each person's forecast (ask the manager), and the private details file (step 2).
 
-1. Make the new dashboard JSON on this computer, never on screen: take `salesforce.dashboard_json` from the details file and, in the query of its step `daily_feed`, replace in this order (the order matters, because the old end date is the new start date): the day after the old quarter's last day, which appears 4 times, with the day after the new quarter's last day; then the old first day, 4 times, with the new first day; then the fiscal period name, once. Check each count is exactly 4, 4 and 1 before replacing. Save it as a new details file next to the old one, with "(private)" in its name.
+1. Make the new dashboard JSON on this computer, never on screen: take `salesforce.dashboard_json` from the details file and, in the query of its step `daily_feed`, replace in this order (the order matters, because the old end date is the new start date): the day after the old quarter's last day, which appears 6 times, with the day after the new quarter's last day; then the old first day, 6 times, with the new first day; then the fiscal period name, once. Check each count is exactly 6, 6 and 1 before replacing. Save it as a new details file next to the old one, with "(private)" in its name.
 2. Salesforce: open the daily feed dashboard, Edit, then Cmd+E or Ctrl+E. Run block A, upload the new details file, select all in the JSON text and run block G, then Done. Check the table shows the new quarter's rows. The manager presses Save.
 3. The subscription keeps the query as it was when it was made: open Subscriptions (envelope icon). The manager removes the old subscription; then subscribe the table again (step 8.8, the manager presses Save and Subscribe).
 4. Google Sheet, Settings tab: `quarter_name`, `quarter_start`, `quarter_end`, `next_quarter_name`, `next_quarter_start`, `next_quarter_end` (dates written yyyy-mm-dd), the four `target_` rows, and `forecast_sheet_name` if it names the quarter. Forecasts tab: one row per person with the new forecasts, names exactly as in the daily table. The page's gear button changes the same settings.

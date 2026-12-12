@@ -573,11 +573,12 @@ html.dark body{background:radial-gradient(1100px 520px at 0% -8%,rgba(91,124,255
 
 /* all four numbers */
 .mx{display:flex;flex-direction:column;gap:6px}
-.mx-r{display:grid;grid-template-columns:104px repeat(4,minmax(0,1fr));gap:6px}
+.mx-r{display:grid;grid-template-columns:124px repeat(4,minmax(0,1fr));gap:6px}
 .mx-h span{align-self:end;font-size:12px;font-weight:650;line-height:1.2;color:var(--navy);text-align:center}
 .mx-h span:first-child{padding-left:6px;text-align:left}
 .mx-n{display:flex;align-items:center;gap:8px;min-width:0;padding:0 6px;border:0;border-radius:10px;background:transparent;color:var(--ink);font:inherit;font-size:13.5px;font-weight:650;text-align:left;cursor:pointer}
 .mx-n:hover{background:var(--hov)}
+.mx-n>span:not(.av){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mx-n .av{width:28px;height:28px;font-size:11px}
 .mx-c{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:48px;padding:4px 2px;border-radius:11px;background:var(--tint);line-height:1.15;cursor:pointer;transition:transform .15s ease,box-shadow .15s ease;animation:pop .45s cubic-bezier(.2,.9,.3,1.2) both;animation-delay:calc(var(--i,0) * 50ms + var(--j,0) * 35ms + .1s)}
 .mx-c:hover{position:relative;z-index:1;transform:scale(1.07);box-shadow:var(--shadow-2)}

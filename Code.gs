@@ -1,5 +1,5 @@
 /**
- * Team control room (Google Apps Script), version 1.1. Author: Manal Rizq.
+ * Team control room (Google Apps Script), version 1.2. Author: Manal Rizq.
  * One file for the whole back end: the nine parts below, in this order: Config, Util, Csv, Payload, Plan, Store, Feed, Setup, Code.
  * The page files are Index.html, Styles.html and App.html; the manifest is appsscript.json.
  * No team values in the code: they live in the Settings and Forecasts tabs of the sheet.
@@ -15,7 +15,7 @@
  * Author: Manal Rizq.
  */
 var CFG = {
-  version: '1.1',
+  version: '1.2',
   tz: 'Europe/Madrid',      // Barcelona: the manager's time zone (Central European Time)
   tzLabel: 'Barcelona',
   tzBaseMinutes: 60,        // minutes ahead of UTC in winter; one more in summer (EU rule)
@@ -27,7 +27,7 @@ var CFG = {
   // Optional: "oid" = the Salesforce opportunity record ID on "opp" rows (text as given, never filled down).
   // Older files may not have it. Any other unknown column is ignored.
   optionalColumns: ['oid'],
-  kinds: ['adr', 'meet', 'held', 'bkd', 'opp'],
+  kinds: ['adr', 'meet', 'held', 'bkd', 'opp', 'xheld', 'qual'],
   textColumns: ['kind', 'adr', 'ramp', 'account', 'opp', 'stage', 'status'],
   dateColumns: ['day', 'scoped', 'approved'],
   countColumns: ['dm', 'xdr', 'disc', 'scope', 'n'],
@@ -85,6 +85,7 @@ var CFG = {
     ['plan_name', 'weekly plan', 'The name the page gives the weekly plan sheet.'],
     ['forecast_sheet_name', 'forecast sheet', 'The name the page gives the sheet the targets and forecasts come from.'],
     ['salesforce_url', '', 'Optional: the Salesforce address, such as https://yourcompany.lightning.force.com, so opportunity names open in Salesforce.'],
+    ['short_names', '', 'Optional: shorter names for the page where space is tight, written Full Name = Short, such as Christopher Jones = Chris. Several: separate them with semicolons.'],
     ['last_update', '', 'Written by the script: time of the last good update (UTC).'],
     ['last_status', '', 'Written by the script: ok, seed, not_updated_today or error.'],
     ['last_message', '', 'Written by the script: what happened in the last run.'],
@@ -129,7 +130,6 @@ var CFG = {
   clocks: [
     { label: 'Barcelona', tz: 'Europe/Madrid' },
     { label: 'Dublin', tz: 'Europe/Dublin' },
-    { label: 'Riyadh', tz: 'Asia/Riyadh' },
     { label: 'Dubai', tz: 'Asia/Dubai' }
   ],
 
@@ -658,7 +658,8 @@ function buildPayload_(input) {
     var a = byName[r.adr];
     if (!a) {
       a = byName[r.adr] = { name: r.adr, ramping: false, actual: { dm: 0, xdr: 0, disc: 0, scope: 0 },
-                            forecast: { dm: 0, xdr: 0, disc: 0, scope: 0 }, held: {}, booked: {}, bkd: {} };
+                            forecast: { dm: 0, xdr: 0, disc: 0, scope: 0 }, held: {}, booked: {}, bkd: {},
+                            xheld: {}, qual: {} };
       names.push(r.adr);
     } else {
       problems.push('Two "adr" rows for ' + r.adr + ': their numbers are added together.');
@@ -667,13 +668,17 @@ function buildPayload_(input) {
     CFG.metrics.forEach(function (k) { a.actual[k] += r[k] || 0; });
   });
 
+  // Short names for tight spots on the page (Settings short_names).
+  var shorts = shortNamesFrom_(settings.short_names).map;
+  names.forEach(function (n) { byName[n].short = shorts[normName_(n)] || ''; });
+
   // Team totals
   var team = { dm: 0, xdr: 0, disc: 0, scope: 0, approved: 0, booked: 0 };
   names.forEach(function (n) { CFG.metrics.forEach(function (k) { team[k] += byName[n].actual[k]; }); });
 
   // Day maps and opportunities
   var opps = [];
-  var mapOf = { held: 'held', meet: 'booked', bkd: 'bkd' };
+  var mapOf = { held: 'held', meet: 'booked', bkd: 'bkd', xheld: 'xheld', qual: 'qual' };
   rows.forEach(function (r) {
     if (mapOf[r.kind]) {
       if (r.kind === 'meet') team.booked += r.n || 0;
@@ -756,8 +761,11 @@ function payloadStatus_(st, rowCount, updated, now, noNumbers, source) {
   var state = cleanText_(st.state);
   var message = cleanText_(st.message);
   if (!rowCount) {
-    state = 'error';
+    // A new copy before its first update: a calm "empty" state, not a failure (a real error stays an error), and
+    // no Forecasts names: every name is missing until the first table arrives.
+    state = state === 'error' ? 'error' : 'empty';
     message = 'No numbers yet. ' + (message || 'The first update has not run.');
+    noNumbers = [];
   } else if (['ok', 'not_updated_today', 'error', 'seed'].indexOf(state) < 0) {
     state = 'ok';
   }
@@ -871,6 +879,27 @@ function weeksOutsideQuarter_(weeks, qStart, qEnd, lead) {
 }
 
 /** Plain-English problems with the Settings tab (empty list when all is well). Shown as payload.settingsProblems. */
+/**
+ * Pure. Settings short_names, "Full Name = Short; Other Name = Oth", as {map: {normalised full name: short}, problems}.
+ * A short name has at most 20 characters; an entry without "=" is reported and left out.
+ */
+function shortNamesFrom_(text) {
+  var out = { map: {}, problems: [] };
+  cleanText_(text).split(/[;\n]/).forEach(function (part) {
+    part = part.trim();
+    if (!part) return;
+    var m = /^(.+?)\s*=\s*(.+)$/.exec(part);
+    if (!m) { out.problems.push('Settings: "' + part + '" in short_names is not written Full Name = Short.'); return; }
+    var short = m[2].trim();
+    if (short.length > 20 || /[\u0000-\u001f\u007f]/.test(short)) {
+      out.problems.push('Settings: the short name "' + short + '" in short_names is longer than 20 characters or has a control character.');
+      return;
+    }
+    out.map[normName_(m[1])] = short;
+  });
+  return out;
+}
+
 function settingsProblems_(s) {
   s = s || {};
   var out = [];
@@ -908,6 +937,7 @@ function settingsProblems_(s) {
     out.push('Settings: salesforce_url "' + text('salesforce_url') + '" is not a Salesforce address (https://...force.com or ' +
       'https://...salesforce.com), so opportunity names are not links.');
   }
+  shortNamesFrom_(s.short_names).problems.forEach(function (p) { out.push(p); });
   CFG.nameKeys.forEach(function (k) {
     var v = text(k);
     if (v.length > 80) out.push('Settings: ' + k + ' is longer than 80 characters.');
@@ -1834,12 +1864,6 @@ function applyFeed_(res, source, meta) {
 
   writeSettingValues_({ last_update: now.toISOString(), last_status: state, last_message: message,
                  last_email_date: meta.emailDate || '', last_rows: String(res.rows.length), last_source: source });
-  var locked = source !== 'seed' && !cleanText_(settings.feed_sender) ? salesforceSender_(meta.from) : '';
-  if (locked) {
-    writeSettingValues_({ feed_sender: locked });
-    appendLog_('settings', 'ok', 'feed_sender set to ' + locked + ' (the sender of the first good email, a Salesforce address): ' +
-      'from now on only its email is read.');
-  }
   var details = [counts,
     'filled down: kind ' + res.filled.kind + ', adr ' + res.filled.adr + (res.filled.adrWithKind ? ' (' + res.filled.adrWithKind + ' with a kind written)' : ''),
     res.problems.length ? 'not read: ' + describeProblems_(res.problems, 20) : '',
@@ -1855,11 +1879,16 @@ function applyFeed_(res, source, meta) {
 
 // ---------- Gmail (read only) ----------
 
-/** The Gmail search: feed_query, plus from:<feed_sender> when set; without a sender, the owner's own mail is left out. */
+/**
+ * The Gmail search: feed_query, plus from:<feed_sender> when set. Without a sender: from:me, because CRM Analytics
+ * sends the subscription email from the subscriber's own address (seen 11 Dec 2026), so only the owner's own mail
+ * is read. Mail that only claims to come from the owner fails the domain's checks and lands in spam, which the
+ * search leaves out.
+ */
 function feedQuery_(settings) {
   var q = cleanText_(settings.feed_query) || CFG.settingsDefaults.filter(function (r) { return r[0] === 'feed_query'; })[0][1];
   var sender = cleanText_(settings.feed_sender);
-  return sender ? q + ' from:' + sender : q + ' -from:me';
+  return sender ? q + ' from:' + sender : q + ' from:me';
 }
 
 /**
@@ -1965,12 +1994,6 @@ function deleteTriggersFor_(handler) {
   return n;
 }
 
-/** The address in a From header when it is a Salesforce address (salesforce.com or force.com), else ''. Pure. */
-function salesforceSender_(from) {
-  var s = cleanText_(from), m = /<([^<>\s]+@[^<>\s]+)>\s*$/.exec(s), addr = (m ? m[1] : s).toLowerCase();
-  return /^[^@\s<>"]+@(?:[a-z0-9-]+\.)*(?:salesforce\.com|force\.com)$/.test(addr) ? addr : '';
-}
-
 // ====================================================================================================
 // Setup
 // ====================================================================================================
@@ -2010,6 +2033,10 @@ function setup() {
   if (oldTz !== CFG.tz) {
     ss.setSpreadsheetTimeZone(CFG.tz);
     notes.push('Spreadsheet time zone set to ' + CFG.tz + ' (it was ' + oldTz + ').');
+  }
+  // A copy of a prepared sheet carries the script file "Details": its values go in once, on the first setup.
+  if (typeof DETAILS !== 'undefined' && !cleanText_(readSettings_().manager_name)) {
+    try { notes.push(applyDetails_('')); } catch (err) { notes.push('Details NOT imported: ' + errorText_(err)); }
   }
   cacheClear_();
   appendLog_('setup', 'ok', notes.join(' | '));
@@ -2085,13 +2112,10 @@ function checkSetup() {
   duplicateSettingKeys_(readTable_(CFG.tabs.settings)).forEach(function (k) {
     problems.push('Settings: ' + k + ' is there twice; the first row counts.');
   });
-  if (!cleanText_(settings.feed_sender)) {
-    problems.push('Settings: feed_sender is empty, so any email matching feed_query (except your own) is accepted. ' +
-      'Copy the sender from the Log ("from: ...") after the first morning email.');
-  }
   var fc = readForecasts_();
   if (!fc.length) problems.push('Forecasts: no rows.');
   lines.push(problems.length ? 'Settings problems:\n- ' + problems.join('\n- ') : 'Settings: no problems found.');
+  lines.push('Email search: ' + feedQuery_(settings) + '.');
 
   var upd = parseIso_(settings.last_update);
   lines.push('Last update: ' + (upd ? formatAsOf_(upd) : 'none yet') + '; status ' + (settings.last_status || 'none') +
@@ -2127,6 +2151,11 @@ function checkSetup() {
  */
 function importDetails() {
   requireOwner_();
+  return applyDetails_(' Now delete the script file "Details" and run Check setup.');
+}
+
+/** Checks DETAILS, then writes it (all or nothing); logs and returns the summary plus tail. Used by importDetails and setup. */
+function applyDetails_(tail) {
   var d = typeof DETAILS === 'undefined' ? null : DETAILS;
   var res = detailsToWrite_(d, readSettings_());
   if (!res.ok) throw new Error('Nothing imported. The details file has problems:\n- ' + res.problems.join('\n- '));
@@ -2134,7 +2163,7 @@ function importDetails() {
   writeForecasts_(res.forecasts);
   cacheClear_();
   var summary = 'Details imported: ' + Object.keys(res.settings).length + ' settings (' + Object.keys(res.settings).join(', ') +
-    ') and ' + res.forecasts.length + ' forecast row(s). Now delete the script file "Details" and run Check setup.';
+    ') and ' + res.forecasts.length + ' forecast row(s).' + (tail || '');
   appendLog_('details', 'ok', summary);
   Logger.log(summary);
   return summary;

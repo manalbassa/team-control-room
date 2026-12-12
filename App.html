@@ -58,8 +58,8 @@
   function stage(o) { return o.status === 'Closed Lost' ? 'Lost' : o.status === 'Approved' ? 'Approved' : o.scope ? 'Scope' : 'Discovery'; }
   var tot = { b: 0, n7: 0, opps: 0, arr: 0, Discovery: 0, Scope: 0, Approved: 0, Lost: 0, arrBy: { Discovery: 0, Scope: 0, Approved: 0, Lost: 0 } };
   var people = D.adrs.map(function (a) {
-    var p = { name: a.name, first: first(a.name), ramping: a.ramping, s: {}, nb: 0, rel: 0, b: 0, n7: 0, opps: 0, Discovery: 0, Scope: 0, Approved: 0, Lost: 0,
-      held: a.held || {}, booked: a.booked || {}, bkd: a.bkd || {}, list: [] };
+    var p = { name: a.name, first: a.short || first(a.name), ramping: a.ramping, s: {}, nb: 0, rel: 0, b: 0, n7: 0, opps: 0, Discovery: 0, Scope: 0, Approved: 0, Lost: 0,
+      held: a.held || {}, booked: a.booked || {}, bkd: a.bkd || {}, xheld: a.xheld || {}, qual: a.qual || {}, list: [] };
     KEYS.forEach(function (k) { p.s[k] = st(a.actual[k], (a.forecast || {})[k]); if (p.s[k].k === 'behind') p.nb++; if (p.s[k].k !== 'none') p.rel += p.s[k].rel; });
     Object.keys(p.booked).forEach(function (d) { var o = (parse(d) - T0) / DAY; if (o < 0) return; p.b += p.booked[d]; if (o < 7) p.n7 += p.booked[d]; });
     D.opps.forEach(function (o) { if (o.adr === a.name) { p.opps++; p[stage(o)]++; p.list.push(o); } });
@@ -183,7 +183,13 @@
     var cum = [0], c = 0, byDay = {}, i, d, n = day - 1;
     if (k === 'dm') people.forEach(function (p) { Object.keys(p.held).forEach(function (x) { byDay[x] = (byDay[x] || 0) + p.held[x]; }); });
     else if (k === 'disc') D.opps.forEach(function (o) { byDay[o.opened] = (byDay[o.opened] || 0) + 1; });
-    else return null;
+    else {
+      // XDR DMs held and Scope NWLs qualified, by day: only in a table that has them (rows xheld and qual)
+      var f = k === 'xdr' ? 'xheld' : k === 'scope' ? 'qual' : '', any = false;
+      if (!f) return null;
+      people.forEach(function (p) { Object.keys(p[f]).forEach(function (x) { any = true; byDay[x] = (byDay[x] || 0) + p[f][x]; }); });
+      if (!any) return null;
+    }
     for (i = 1; i <= n; i++) { d = iso(parse(Q.start) + (i - 1) * DAY); c += byDay[d] || 0; cum.push(c); }
     return cum;
   }
@@ -341,7 +347,8 @@
       var ok = !!dailySeries(kk) || !!historySeries(kk);
       return '<button class="btn" data-act="trend" data-v="' + kk + '" aria-pressed="' + (kk === k) + '"' + (ok ? '' : ' disabled data-tip="Starts filling from the second morning: the script keeps a copy each day"') + '>' + LABEL[kk] + '</button>';
     }).join('');
-    var note = cum ? (k === 'dm' ? 'DMs by the day they were held (' + SRC + ').' : 'Discovery NWLs by the day they were opened (' + SRC + ').') : hist ? 'From the copies the script keeps each morning.' : 'No daily copies yet: the line starts on the second morning the script runs.';
+    var note = cum ? { dm: 'DMs by the day they were held', xdr: 'XDR DMs by the day they were held', disc: 'Discovery NWLs by the day they were opened',
+      scope: 'Scope NWLs by the day they were qualified' }[k] + ' (' + SRC + ').' : hist ? 'From the copies the script keeps each morning.' : 'No daily copies yet: the line starts on the second morning the script runs.';
     return '<div class="ch-top"><div class="seg" role="group" aria-label="Which number">' + opts + '</div><span class="key"><i></i>so far<i class="k-should"></i>where it should be<i class="k-up"></i>ahead<i class="k-dn"></i>behind</span></div><div class="trw" data-trend="' + k + '">' + g + '</div><p class="ex-note">' + note + ' Hover the chart for any day.</p>';
   }
   function bindTrend() {
@@ -675,7 +682,7 @@
 
   // ---------- the frame: top bar, notice, info drawer, footer ----------
   function top() {
-    var st0 = D.status || {}, cls = st0.state === 'error' ? ' err' : st0.state === 'not_updated_today' ? ' warn' : '';
+    var st0 = D.status || {}, cls = st0.state === 'error' ? ' err' : st0.state === 'not_updated_today' || st0.state === 'empty' ? ' warn' : '';
     var nav = [['overview', IC.home, 'Overview'], ['pipeline', IC.pipe, 'Pipeline'], ['people', IC.people, '1:1 pages'], ['commits', IC.commit, 'Commits']];
     var h = '<header class="top"><div class="top-in"><div class="brand"><span class="logo">' + IC.logo + '</span><span><b>Team control room</b><small>' + (D.manager ? esc(D.manager) + '’s ADRs' : 'The team’s ADRs') + '</small></span></div>';
     h += '<nav class="nav" aria-label="Pages">' + nav.map(function (n) { return '<button class="navb" data-act="view" data-v="' + n[0] + '"' + (S.view === n[0] ? ' aria-current="page"' : '') + '>' + n[1] + '<span>' + n[2] + '</span></button>'; }).join('') + '</nav>';
@@ -691,7 +698,7 @@
   function notice() {
     var st0 = D.status || {};
     if (st0.state === 'not_updated_today') return '<div class="notice">' + IC.warn + '<span><b>Not updated today.</b> The morning email from ' + SRC + ' has not arrived yet, so these are the numbers from ' + esc(D.asOf || 'the last update') + '.</span></div>';
-    if (st0.state === 'error') return '<div class="notice err">' + IC.warn + '<span><b>The last update did not work.</b> ' + esc(st0.message || '') + ' These are the numbers from ' + esc(D.asOf || 'the last good update') + '.</span></div>';
+    if (st0.state === 'error') return '<div class="notice err">' + IC.warn + '<span><b>The last update did not work.</b> ' + esc(st0.message || '') + (people.length ? ' These are the numbers from ' + esc(D.asOf || 'the last good update') + '.' : '') + '</span></div>';
     return '';
   }
   function info() {
@@ -767,6 +774,12 @@
       else { btn.disabled = false; if (msg) msg.textContent = 'Not saved: ' + ((res && (res.problems || [res.message])) || ['no answer']).join('; ') + '.'; }
     }).withFailureHandler(function (err) { btn.disabled = false; if (msg) msg.textContent = 'Not saved: ' + (err && err.message ? err.message : String(err)); }).saveSettings(x);
   }
+  function firstRun() {
+    // A new copy before its first update: what to expect, not a page of zeros.
+    return hero('<p class="eyebrow">' + fmtLong(D.today) + ' · ' + esc(Q.name) + '</p><h1 class="hello">' + greet() + (MGR ? ', ' + MGR : '') + '</h1>'
+      + '<p class="story">No numbers yet.</p><p class="story2">They come with the first update: by itself tomorrow morning, or now with Team control room &gt; Update now in the sheet, once today’s ' + SRC + ' email is in the inbox. Then reload this page.</p>',
+      '<div class="qbox">' + timeline() + clocks() + '</div>', 'hx-ov');
+  }
   function empty() {
     var q = D.quarters[S.q];
     return '<section class="card empty"><div class="e1">' + esc(q.name) + ' has not started</div><div class="e2">' + fmtS(q.start) + ' to ' + fmt(q.end) + '. No targets or results yet.</div><button class="btn solid" data-act="q" data-v="0">' + IC.back + '<span>Back to ' + esc(D.quarters[0].name) + '</span></button></section>';
@@ -802,7 +815,7 @@
 
   function render(quiet) {
     document.documentElement.classList.toggle('quiet', !!quiet);
-    var body = S.q !== 0 ? empty() : V[S.view]();
+    var body = !people.length ? firstRun() : S.q !== 0 ? empty() : V[S.view]();
     document.getElementById('app').innerHTML = top() + '<main class="wrap"><div class="view" data-view="' + S.view + '">' + notice() + body + '</div>'
       + '<footer class="foot"><span>Numbers from ' + SRC + ' (CRM Analytics) · targets and forecasts from ' + (MGR ? MGR + '’s' : 'the manager’s') + ' ' + FCS + ' · commits from the ' + PLAN + '</span><span>' + esc(D.asOf || '') + '</span></footer></main>' + (S.info ? info() : '') + (S.settings ? settingsDrawer() : '');
     bindTrend();
