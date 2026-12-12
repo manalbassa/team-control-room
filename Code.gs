@@ -604,7 +604,8 @@ function summariseFeed_(res) {
   return 'adr ' + c.adr + ' (dm ' + fmtInt_(s.adr.dm) + ', xdr ' + fmtInt_(s.adr.xdr) + ', disc ' + fmtInt_(s.adr.disc) +
     ', scope ' + fmtInt_(s.adr.scope) + '); meet ' + c.meet + ' (n ' + fmtInt_(s.meet.n) + '); held ' + c.held +
     ' (n ' + fmtInt_(s.held.n) + '); bkd ' + c.bkd + ' (n ' + fmtInt_(s.bkd.n) + '); opp ' + c.opp + ' (n ' +
-    fmtInt_(s.opp.n) + ', arr ' + fmtInt_(s.opp.arr) + ')';
+    fmtInt_(s.opp.n) + ', arr ' + fmtInt_(s.opp.arr) + '); xheld ' + c.xheld + ' (n ' + fmtInt_(s.xheld.n) + '); qual ' + c.qual +
+    ' (n ' + fmtInt_(s.qual.n) + ')';
 }
 
 /** The values that could not be read, for the Log (at most `max`). */
@@ -1870,7 +1871,7 @@ function applyFeed_(res, source, meta) {
     res.warnings.length ? 'warnings: ' + res.warnings.slice(0, 20).join(' ') : '',
     meta.subject ? 'subject: ' + meta.subject : '',
     meta.from ? 'from: ' + meta.from : '',
-    meta.filename ? 'file: ' + meta.filename + (meta.csvCount > 1 ? ' (first of ' + meta.csvCount + ' .csv files)' : '') : '',
+    meta.filename ? 'file: ' + meta.filename + (meta.csvCount > 1 ? ' (one of ' + meta.csvCount + ' .csv files)' : '') : '',
     'commits: ' + commits.message].filter(function (x) { return x; }).join(' | ');
   appendLog_(source, state, message + ' | ' + details);
   cacheClear_();
@@ -1906,7 +1907,7 @@ function findTodaysFeed_(settings, today) {
   });
   var pick = pickTodaysMessage_(candidates, today);
   if (!pick) return { feed: null, note: explainNoFeed_(candidates, today) };
-  var part = pick.parts[0];
+  var part = feedPart_(pick.parts, feedQuery_(settings));
   var data = part.body.attachmentId ?
     Gmail.Users.Messages.Attachments.get('me', pick.id, part.body.attachmentId).data : part.body.data;
   return { feed: { id: pick.id, emailDate: new Date(pick.internalDate).toISOString(), subject: pick.subject, from: pick.from,
@@ -1951,6 +1952,18 @@ function pickTodaysMessage_(candidates, today) {
 }
 
 /** Pure. The message parts that are .csv attachments, in order (nested parts included). */
+/**
+ * Pure. Which .csv file to read when the email has several (a manager who subscribes to other tables gets them all in
+ * one email): the first whose file name holds the search's quoted words, such as "daily feed"; else the first.
+ */
+function feedPart_(parts, query) {
+  var m = /"([^"]+)"/.exec(String(query || '')), words = m ? m[1].toLowerCase() : '';
+  for (var i = 0; words && i < parts.length; i++) {
+    if (String(parts[i].filename || '').toLowerCase().indexOf(words) >= 0) return parts[i];
+  }
+  return parts[0];
+}
+
 function csvParts_(payload) {
   var out = [];
   (function walk(p) {
